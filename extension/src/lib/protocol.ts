@@ -14,7 +14,7 @@ export const PAGE_TAG = '__meetTranslate';
 // popup → bridge
 export type PopupRequest =
   | { type: 'status' }
-  | { type: 'start'; target: string }
+  | { type: 'start'; target: string; voice: string; chunkMs?: number; instruction?: string }
   | { type: 'stop' };
 
 export interface BridgeState {
@@ -22,21 +22,35 @@ export interface BridgeState {
   target: string | null;
   /** How many Meet mic streams the page script has replaced so far. */
   micHooks: number;
-  lags: number[];
+  voice: string;
+  /** Per utterance, ms: speech start → first translation; speech end → last translation. */
+  timings: { start: number[]; tail: number[] };
+  playback: PlaybackStats | null;
   error: string | null;
   errorCode: 'mic-permission' | null;
   lastCaption: { heard: string; said: string };
+}
+
+/** Reported by the page script: how smoothly translated audio plays. */
+export interface PlaybackStats {
+  /** Times the buffer ran dry mid-speech (audible as a gap / stutter). */
+  underruns: number;
+  underrunMs: number;
+  /** Current playback buffer (adapts upward after underruns). */
+  leadMs: number;
+  /** Median offscreen → page delivery time of audio chunks. */
+  deliveryMs: number;
 }
 
 // bridge → background
 export type BackgroundRequest = { type: 'ensure-offscreen' };
 
 // bridge ⇄ offscreen over the port
-export type ToOffscreen = { type: 'start'; target: string };
+export type ToOffscreen = { type: 'start'; target: string; voice: string; chunkMs?: number; instruction?: string };
 export type FromOffscreen =
   | { type: 'ready' }
-  | { type: 'audio'; data: string } // base64 PCM16 @ 24 kHz
-  | { type: 'lag'; ms: number }
+  | { type: 'audio'; data: string; sentAt: number } // base64 PCM16 @ 24 kHz; Date.now()
+  | { type: 'timing'; kind: 'start' | 'tail'; ms: number }
   | { type: 'caption'; heard?: string; said?: string }
   | { type: 'error'; message: string; code?: 'mic-permission' }
   | { type: 'closed'; reason: string };
@@ -44,5 +58,5 @@ export type FromOffscreen =
 // bridge ⇄ page script
 export type ToPage =
   | { type: 'translating'; on: boolean }
-  | { type: 'audio'; data: string };
-export type FromPage = { type: 'mic-hooked'; count: number };
+  | { type: 'audio'; data: string; sentAt: number };
+export type FromPage = { type: 'mic-hooked'; count: number } | ({ type: 'playback' } & PlaybackStats);

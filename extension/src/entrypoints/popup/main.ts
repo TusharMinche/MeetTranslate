@@ -1,4 +1,4 @@
-import { DEFAULT_TARGET_LANGUAGE } from '@/lib/config';
+import { DEFAULT_TARGET_LANGUAGE, DEFAULT_VOICE, VOICE_CHOICES } from '@/lib/config';
 import type { BridgeState, PopupRequest } from '@/lib/protocol';
 
 /**
@@ -8,6 +8,9 @@ import type { BridgeState, PopupRequest } from '@/lib/protocol';
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const target = $<HTMLInputElement>('target');
 target.value = localStorage.getItem('target') ?? DEFAULT_TARGET_LANGUAGE;
+const voice = $<HTMLSelectElement>('voice');
+for (const v of VOICE_CHOICES) voice.add(new Option(v.label, v.id));
+voice.value = localStorage.getItem('voice') ?? DEFAULT_VOICE;
 
 let tabId: number | undefined;
 let state: BridgeState | null = null;
@@ -30,14 +33,19 @@ function render() {
   $('hooks').textContent = state.micHooks
     ? `Meet's mic is routed through the extension (${state.micHooks} stream${state.micHooks > 1 ? 's' : ''}).`
     : "Meet hasn't opened the mic yet. Reload the Meet tab if it already has.";
-  const { lags } = state;
-  $('lag').textContent = lags.length
-    ? `Lag: last ${lags.at(-1)} ms · median ${median(lags)} ms · ${lags.length} utterance${lags.length > 1 ? 's' : ''}`
+  const { start, tail } = state.timings;
+  $('lag').textContent = start.length
+    ? `Start lag: median ${median(start)} ms (last ${start.at(-1)}, n=${start.length})` +
+      (tail.length ? ` · after you stop: median ${median(tail)} ms` : '')
+    : '';
+  const pb = state.playback;
+  $('playback').textContent = pb
+    ? `Playback buffer ${pb.leadMs} ms · stutters ${pb.underruns} (${pb.underrunMs} ms) · delivery ${pb.deliveryMs} ms`
     : '';
   $('error').textContent = state.error ?? '';
   $('perm').hidden = state.errorCode !== 'mic-permission';
   $('toggle').textContent = running ? 'Stop' : 'Start translating';
-  target.disabled = running;
+  target.disabled = voice.disabled = running;
   const { heard, said } = state.lastCaption;
   $('caption').hidden = !heard && !said;
   $('caption').textContent = `Heard: ${heard}\nSaid: ${said}`;
@@ -52,7 +60,8 @@ $('toggle').addEventListener('click', async () => {
   const running = state?.status === 'starting' || state?.status === 'translating';
   const code = target.value.trim() || DEFAULT_TARGET_LANGUAGE;
   localStorage.setItem('target', code);
-  state = await ask(running ? { type: 'stop' } : { type: 'start', target: code });
+  localStorage.setItem('voice', voice.value);
+  state = await ask(running ? { type: 'stop' } : { type: 'start', target: code, voice: voice.value });
   render();
 });
 

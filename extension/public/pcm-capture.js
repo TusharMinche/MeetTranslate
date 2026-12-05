@@ -1,13 +1,14 @@
 /**
  * AudioWorklet (runs on the audio thread): float samples → 16-bit PCM, posted
- * to the main thread in 100 ms chunks. The AudioContext is created at
- * 16 kHz, so Chrome has already resampled the mic and 100 ms = 1600 samples
- * = 3200 bytes, exactly what the model wants.
+ * to the main thread in chunks (100 ms by default). The AudioContext is created
+ * at 16 kHz, so Chrome has already resampled the mic and 100 ms = 1600
+ * samples = 3200 bytes, exactly what the model wants.
  */
 class PcmCapture extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.chunk = new Int16Array(Math.round(sampleRate / 10));
+    const chunkMs = (options && options.processorOptions && options.processorOptions.chunkMs) || 100;
+    this.chunk = new Int16Array(Math.round((sampleRate * chunkMs) / 1000));
     this.len = 0;
   }
 

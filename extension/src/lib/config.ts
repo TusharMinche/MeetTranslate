@@ -1,11 +1,37 @@
 /**
- * Step 1 settings. The language picker arrives in step 3; until then change
- * the default here (or type another code in the popup).
+ * Settings that are easy to change by hand. The popup can override the
+ * target language and voice; the full picker arrives in step 3.
  *
  * BCP-47 code of the language the OTHER person should hear, e.g. "en", "hi",
  * "mr". The model detects the language I speak, so only the target is needed.
  */
 export const DEFAULT_TARGET_LANGUAGE = 'en';
+
+/**
+ * Output voice. '' = "instant voice replication": the model imitates the
+ * speaker's voice on the fly (can drift after pauses). Otherwise a preset
+ * voice id from GET /v1beta/voices?type=prebuilt, e.g. 'en-in-assistant-4'.
+ * One voice for the whole session.
+ */
+export const DEFAULT_VOICE = '';
+
+/** A few presets offered in the popup (any id from the voices API works). */
+export const VOICE_CHOICES: { id: string; label: string }[] = [
+  { id: '', label: 'Match my voice (replication)' },
+  { id: 'en-in-assistant-4', label: 'Indian English · male · approachable' },
+  { id: 'en-in-assistant-10', label: 'Indian English · male · calm' },
+  { id: 'en-in-assistant-8', label: 'Indian English · female · crisp' },
+  { id: 'en-in-assistant-3', label: 'Indian English · female · warm' },
+  { id: 'achird', label: 'Achird · male · friendly (multilingual)' },
+  { id: 'kore', label: 'Kore · female · firm (multilingual)' },
+];
+
+/**
+ * Mic chunk length sent to the model. The translate docs recommend 100 ms;
+ * the general Live API docs say 20-40 ms. Smaller chunks can only shave the
+ * time a word waits to be sent (≤ one chunk).
+ */
+export const CHUNK_MS = 100;
 
 export const MODEL = 'gemini-4-live-translate';
 

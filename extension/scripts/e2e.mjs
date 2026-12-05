@@ -10,7 +10,9 @@
  *  4. Starts translation, then reports lag, captions and whether the stream
  *     Meet receives is audible before (passthrough) and after (translation).
  *
- * Usage: pnpm build && CHROME_PATH="/path/to/Google Chrome for Testing" pnpm e2e [target]
+ * Usage: pnpm build && CHROME_PATH="/path/to/Google Chrome for Testing" pnpm e2e [target] [voice|-] [chunkMs]
+ *   voice "-" (default) = instant voice replication. Writes, to .output/e2e/:
+ *   model-<tag>.wav (what the model returned) and meet-<tag>.webm (what Meet would send).
  * Get Chrome for Testing: npx @puppeteer/browsers install chrome@stable
  */
 import { execFileSync } from 'node:child_process';
@@ -19,17 +21,27 @@ import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
 
 const target = process.argv[2] ?? 'hi';
+const voice = !process.argv[3] || process.argv[3] === '-' ? '' : process.argv[3];
+const chunkMs = Number(process.argv[4] ?? 100);
+const RUN_S = Number(process.env.RUN_S ?? 70);
+const instruction = process.env.INSTRUCTION ?? '';
+const tag = `${target}-${voice || 'replica'}-${chunkMs}ms${instruction ? '-instr' : ''}${process.env.SPEECH === 'short' ? '-short' : ''}`;
 const chromePath = process.env.CHROME_PATH;
 if (!chromePath) throw new Error('Set CHROME_PATH to a Chrome for Testing binary.');
 const root = fileURLToPath(new URL('..', import.meta.url));
 const extPath = `${root}.output/chrome-mv3`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Test speech: 1 s silence, ~9 s of English, 3.5 s silence (so each loop is an utterance).
+// Test speech: 1 s silence, ~9 s of English, 6 s silence, looped. The long pause lets the
+// translation finish, so each loop is a separate utterance with its own start lag and tail.
 mkdirSync(`${root}.output/e2e`, { recursive: true });
 const raw = `${root}.output/e2e/say.wav`;
+// SPEECH=short uses one short conversational sentence (~2.5 s) instead.
+const speech = process.env.SPEECH === 'short'
+  ? 'Can you share your screen for a minute?'
+  : "Hello everyone, thank you for joining the call. Before Friday's release, I want to show you the new payment flow. It is much faster than the old one.";
 execFileSync('say', ['-v', 'Samantha', '--file-format=WAVE', '--data-format=LEI16@48000', '-o', raw,
-  "[[slnc 1000]] Hello everyone, thank you for joining the call. Before Friday's release, I want to show you the new payment flow. It is much faster than the old one. [[slnc 3500]]"]);
+  `[[slnc 1000]] ${speech} [[slnc 6000]]`]);
 const wavB64 = readFileSync(raw).toString('base64');
 
 const browser = await puppeteer.launch({
@@ -43,7 +55,16 @@ try {
   const sw = await browser.waitForTarget((t) => t.type() === 'service_worker' && t.url().startsWith('chrome-extension://'));
   const page = await browser.newPage();
   page.on('console', (m) => m.text().includes('MeetTranslate') && console.log('[meet]', m.text()));
-  await page.goto('https://meet.google.com/xyz-abcd-efg', { waitUntil: 'domcontentloaded' });
+  // Serve a stub page at a meet.google.com URL: the extension's content scripts run on it, but
+  // nothing navigates away mid-test (Meet's real page for a fake code eventually redirects).
+  // Set REAL_MEET=1 to use Meet's real pre-join page instead.
+  if (!process.env.REAL_MEET) {
+    await page.setRequestInterception(true);
+    page.on('request', (r) => (r.url() === 'https://meet.google.com/e2e-stub'
+      ? r.respond({ status: 200, contentType: 'text/html', body: '<!doctype html><title>stub</title><p>e2e stub' })
+      : r.continue()));
+  }
+  await page.goto(process.env.REAL_MEET ? 'https://meet.google.com/xyz-abcd-efg' : 'https://meet.google.com/e2e-stub', { waitUntil: 'domcontentloaded' });
 
   // Listen to what Meet would get: the patched getUserMedia stream.
   await page.evaluate(async () => {
@@ -54,6 +75,10 @@ try {
     ac.createMediaStreamSource(s).connect(an);
     const buf = new Float32Array(an.fftSize);
     window.__levels = [];
+    // Record exactly what Meet would send, to listen to afterwards.
+    window.__rec = new MediaRecorder(s, { mimeType: 'audio/webm;codecs=opus' });
+    window.__recChunks = [];
+    window.__rec.ondataavailable = (e) => window.__recChunks.push(e.data);
     setInterval(() => {
       an.getFloatTimeDomainData(buf);
       let x = 0;
@@ -89,24 +114,58 @@ try {
 
   const loud = (xs) => xs.filter((x) => x > 0.01).length;
   const before = await page.evaluate(() => window.__levels.splice(0));
-  console.log('start →', (await send({ type: 'start', target })).status);
-  for (let i = 1; i <= 6; i++) {
-    await sleep(5000);
+  await page.evaluate(() => window.__rec.start(1000));
+  console.log(`start (${tag}) →`, (await send({ type: 'start', target, voice, chunkMs, instruction })).status);
+  for (let i = 1; i <= RUN_S / 10; i++) {
+    await sleep(10_000);
     const s = await send({ type: 'status' });
-    console.log(`t+${i * 5}s`, s.status, 'lags', JSON.stringify(s.lags), s.error ?? '');
+    console.log(`t+${i * 10}s`, s.status, 'start', JSON.stringify(s.timings.start), 'tail', JSON.stringify(s.timings.tail), s.error ?? '');
   }
   const s = await send({ type: 'status' });
   const after = await page.evaluate(() => window.__levels.splice(0));
+
+  // Model pacing: within a burst of output, does audio arrive faster than it plays?
+  const { arrivals, pcm } = await off.evaluate(() => ({ arrivals: __mtDebug.arrivals, pcm: __mtDebug.pcm }));
+  let bursts = 0, behindEvents = 0, worstBehind = 0;
+  for (let i = 0, burstT = 0, audio = 0; i < arrivals.length; i++) {
+    const a = arrivals[i];
+    if (i === 0 || a.t - arrivals[i - 1].t > 1500) { bursts++; burstT = a.t; audio = 0; }
+    // Ahead of real time if this chunk arrived before the audio so far finished playing.
+    const behind = a.t - (burstT + audio);
+    if (behind > 0 && audio > 0) { behindEvents++; worstBehind = Math.max(worstBehind, behind); }
+    audio += a.ms;
+  }
+  const chunkMsList = arrivals.map((a) => a.ms).sort((x, y) => x - y);
+  const pcmBuf = Buffer.concat(pcm.map((b) => Buffer.from(b, 'base64')));
+  const hdr = Buffer.alloc(44);
+  hdr.write('RIFF', 0); hdr.writeUInt32LE(36 + pcmBuf.length, 4); hdr.write('WAVE', 8); hdr.write('fmt ', 12);
+  hdr.writeUInt32LE(16, 16); hdr.writeUInt16LE(1, 20); hdr.writeUInt16LE(1, 22); hdr.writeUInt32LE(24000, 24);
+  hdr.writeUInt32LE(48000, 28); hdr.writeUInt16LE(2, 32); hdr.writeUInt16LE(16, 34); hdr.write('data', 36); hdr.writeUInt32LE(pcmBuf.length, 40);
+  writeFileSync(`${root}.output/e2e/model-${tag}.wav`, Buffer.concat([hdr, pcmBuf]));
+  const webm = await page.evaluate(async () => {
+    window.__rec.stop();
+    await new Promise((r) => setTimeout(r, 500));
+    const b = new Uint8Array(await new Blob(window.__recChunks).arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode(...b.subarray(i, i + 0x8000));
+    return btoa(bin);
+  });
+  writeFileSync(`${root}.output/e2e/meet-${tag}.webm`, Buffer.from(webm, 'base64'));
+  const med = (xs) => [...xs].sort((a, b) => a - b)[xs.length >> 1];
   console.log(JSON.stringify({
+    tag,
     passthroughLoudSamples: `${loud(before)}/${before.length} (fake mic beeps)`,
     translatedLoudSamples: `${loud(after)}/${after.length}`,
-    lagsMs: s.lags,
+    startLagMs: { median: med(s.timings.start), all: s.timings.start },
+    tailMs: { median: med(s.timings.tail), all: s.timings.tail },
+    playback: s.playback,
+    modelPacing: { chunks: arrivals.length, bursts, chunkMsMedian: chunkMsList[chunkMsList.length >> 1], chunksArrivingAfterPlaybackWouldEnd: behindEvents, worstLateMs: Math.round(worstBehind) },
     heard: s.lastCaption.heard.slice(-160),
     said: s.lastCaption.said.slice(-160),
     error: s.error,
   }, null, 1));
   await send({ type: 'stop' });
-  writeFileSync(`${root}.output/e2e/result.json`, JSON.stringify(s, null, 1));
+  writeFileSync(`${root}.output/e2e/result-${tag}.json`, JSON.stringify({ state: s, arrivals }, null, 1));
 } finally {
   await browser.close();
 }

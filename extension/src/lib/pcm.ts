@@ -31,3 +31,15 @@ export function rms(samples: Int16Array): number {
   }
   return Math.sqrt(sum / Math.max(1, samples.length));
 }
+
+/** RMS level of a base64 PCM16 chunk, 0..1 (without allocating a float copy). */
+export function rmsBase64(b64: string): number {
+  const bin = atob(b64);
+  const n = bin.length >> 1;
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    const v = (((bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8)) << 16) >> 16) / 0x8000;
+    sum += v * v;
+  }
+  return Math.sqrt(sum / Math.max(1, n));
+}

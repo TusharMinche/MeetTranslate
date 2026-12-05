@@ -26,7 +26,10 @@ Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-transl
 | Mic permission page | `extension/src/entrypoints/mic-permission/` | Offscreen pages can't show a permission prompt, so you grant mic access once on a visible page of the same origin. |
 | Popup | `extension/src/entrypoints/popup/` | Start/Stop, target language, lag, last captions. |
 
-**Change the default target language** in `extension/src/lib/config.ts` (`DEFAULT_TARGET_LANGUAGE`), or type another BCP-47 code in the popup.
+**Change the defaults** in `extension/src/lib/config.ts`:
+- `DEFAULT_TARGET_LANGUAGE`: also editable in the popup as a BCP-47 code.
+- `DEFAULT_VOICE`: empty means the model imitates your voice ("instant voice replication"). Otherwise use a preset voice id from `GET /v1beta/voices?type=prebuilt` (2,150 voices, including Indian English, Hindi and Marathi ones). The popup offers a few presets.
+- `CHUNK_MS`: the mic chunk size.
 
 ## Setup
 
@@ -50,19 +53,28 @@ You need **headphones**. Without them the mic hears the call audio, and there's 
    - **Same laptop:** open a second Chrome profile *without* the extension (profile menu → Add), join the same meeting there and **mute its mic**. You'll hear "the other person's side" in your headphones from that profile's tab.
 4. **Reload the Meet tab in your main profile** if it was open before you loaded the extension. The page script must run before Meet's code. Join the call. The popup should say *"Meet's mic is routed through the extension"*.
 5. **Pick the target and start.** Speak Marathi or Hindi with target `en`, or speak English with target `hi` / `mr`. Press **Start translating**, talk, and **pause ≥ 1.2 s between sentences** (each pause starts a new lag measurement).
-6. **Read the lag.** The popup shows *last / median / count*. Logs:
-   - the Meet tab's DevTools console, filtered by `MeetTranslate`: `lag 1533 ms (utterance 1)`;
+6. **Read the lag.** The popup shows the median **start lag** (you start talking → translation starts) and the **tail** (you stop → translation finishes), plus playback stats (buffer size, stutters). Logs:
+   - the Meet tab's DevTools console, filtered by `MeetTranslate`: `start lag 2540 ms (utterance 1)`;
    - the offscreen console: `chrome://extensions` → MeetTranslate → *Inspect views: offscreen.html*.
 7. **Stop** in the popup puts your real mic back in Meet.
 
 After code changes: `pnpm build`, click the reload icon on the extension card in `chrome://extensions`, then reload the Meet tab.
 
-### What "lag" means here
-The time from when the speech starts (mic level crosses about −34 dBFS after ≥ 1.2 s of quiet) to when the first translated audio reaches the extension. The other person hears it about 80 ms later (playback buffer) plus Meet's network delay (typically 100–300 ms). The measurement can overstate the lag by up to 100 ms (one chunk), never understate it.
+### What the timings mean
+- **Start lag:** speech starts (mic level crosses about −34 dBFS after ≥ 1.2 s of quiet) → the first *audible* translated audio reaches the extension. The model streams audio continuously, silence included, so silent chunks don't count.
+- **Tail:** the last moment the mic heard speech → the last audible translated audio. This is the wait after you finish a sentence, and usually what *feels* like the delay.
+
+The other person hears both a little later: the playback buffer (60–300 ms, adapts) plus Meet's network delay (typically 100–300 ms). Start lag can be overstated by up to one mic chunk, never understated.
 
 ## Automated end-to-end check (no second person)
 
-`pnpm e2e [target]` (macOS) launches Chrome for Testing with the built extension, opens a Meet link and feeds a `say` recording into the offscreen mic. It then checks that the stream Meet receives carries translated audio, and prints the lag and captions.
+`pnpm e2e [target] [voice|-] [chunkMs]` (macOS; `RUN_S=100`, `INSTRUCTION="…"` optional) launches Chrome for Testing with the built extension, opens a Meet link and feeds a `say` recording into the offscreen mic. It then checks that the stream Meet receives carries translated audio, and prints:
+- start lag and tail per utterance;
+- playback stutters;
+- the model's output pacing;
+- captions.
+
+It also saves `model-*.wav` (what the model returned) and `meet-*.webm` (what Meet would send) in `.output/e2e/` so you can listen to them. By default it uses a stub page at a `meet.google.com` URL; `REAL_MEET=1` uses Meet's real pre-join page instead.
 
 ```bash
 CHROME_PATH="$HOME/.cache/puppeteer/chrome/<version>/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" pnpm e2e hi
@@ -70,10 +82,29 @@ CHROME_PATH="$HOME/.cache/puppeteer/chrome/<version>/chrome-mac-arm64/Google Chr
 
 It needs Chrome for Testing because branded Chrome ignores `--load-extension`. Install it with `npx @puppeteer/browsers install chrome@stable`.
 
+## Measured latency (2026-12-05, `pnpm e2e`, English → Hindi, free tier)
+
+| Setup | Start lag median (range) | Tail median (range) |
+|---|---|---|
+| Replication, 9 s sentence | 3.8 s (2.7–4.5) | 4.2 s (2.7–4.9) |
+| Replication, 40 ms chunks | 3.3 s (2.4–4.4) | 4.6 s (3.8–5.6) |
+| Preset `achird`, 9 s sentence | 3.1 s (2.6–3.2) | 4.0 s (3.8–4.1) |
+| Replication + "be concise" instruction | 2.9 s (2.4–3.1) | 5.6 s (5.3–5.7) |
+| Preset `achird`, 2.5 s sentence | 2.2 s (1.5–3.3) | 3.5 s (3.1–4.5) |
+
+What this shows:
+- **Our pipeline adds about 60–80 ms.** That's the playback buffer, plus 1 ms delivery from the offscreen document to the page, with 0–1 stutters per run. Everything else is the model.
+- **The model streams continuous real-time audio,** silence included, as 250 ms chunks that arrive about 0.36 s ahead of real time. The client can't catch up by skipping silence, because the audio isn't there yet.
+- **Smaller mic chunks (40 ms) didn't help.** We keep the 100 ms that the translate docs recommend.
+- **A "be concise" instruction made the tail worse.**
+- **A preset voice gives the steadiest timing.** Replication varies more from one sentence to the next.
+- **Shorter sentences give a shorter tail.** Most of the "after you stop" wait is the model finishing the translation of a long sentence.
+- **Runs vary by about ±1 s.** It's a preview model on the free tier.
+
 ## Known limits of step 1
 
 - **Mic choice:** the offscreen document uses the system default mic, not the one picked in Meet's settings.
 - **Meet's mute:** muting in Meet silences the translated track, but the translator keeps running and using quota.
-- **No reconnects:** the session isn't reconnected when it drops, and preview-model session limits haven't been measured (step 4).
+- **No reconnects:** the session isn't reconnected when it drops (step 4). Sliding-window compression is on, which lifts the 15-minute audio-session limit, but the roughly 10-minute connection lifetime still applies.
 - **No echo guard:** headphones are required.
 - **Device label:** Meet sees the mic as "MediaStreamAudioDestinationNode".

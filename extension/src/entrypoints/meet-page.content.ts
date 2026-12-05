@@ -36,6 +36,27 @@ let transGain: GainNode;
 let nextPlayTime = 0;
 let hooks = 0;
 
+/**
+ * Jitter buffer. Chunks arrive over the network at uneven times. If the next
+ * chunk is late, playback runs dry and the voice stutters, which sounds
+ * robotic. We start each burst LEAD seconds in the future; every time we
+ * still run dry mid-speech we grow LEAD a little. That trades a few tens of
+ * ms of delay for smooth audio. After 10 s without a stutter it shrinks again,
+ * so it settles on what this connection needs.
+ */
+const LEAD_MIN = 0.06;
+const LEAD_MAX = 0.3;
+const LEAD_STEP = 0.02;
+/** A gap longer than this is the speaker pausing, not a late chunk. */
+const PAUSE_S = 0.5;
+let lead = 0.08;
+let underruns = 0;
+let underrunMs = 0;
+let deliveries: number[] = [];
+let lastReport = 0;
+/** Last time `lead` changed; after 10 s without underruns it shrinks again. */
+let lastLeadChange = 0;
+
 function graph(): AudioContext {
   if (ctx) return ctx;
   ctx = new AudioContext();
@@ -97,11 +118,17 @@ function setTranslating(on: boolean) {
   micGain.gain.setTargetAtTime(on ? 0 : 1, ac.currentTime, 0.02);
   transGain.gain.setTargetAtTime(on ? 1 : 0, ac.currentTime, 0.02);
   if (!on) nextPlayTime = 0;
+  if (on) {
+    underruns = underrunMs = 0;
+    deliveries = [];
+  }
 }
 
 /** Queue a translated chunk right after the previous one (gapless). */
-function play(b64: string) {
+function play(b64: string, sentAt: number) {
   const ac = graph();
+  deliveries.push(Date.now() - sentAt);
+  if (deliveries.length > 200) deliveries.shift();
   const samples = base64ToFloat32(b64);
   if (!samples.length) return;
   // The buffer is 24 kHz; Chrome resamples it to the context's rate (48 kHz).
@@ -110,17 +137,43 @@ function play(b64: string) {
   const src = ac.createBufferSource();
   src.buffer = buffer;
   src.connect(transGain);
-  // After a pause, start 80 ms ahead so network jitter doesn't cause gaps.
-  const at = Math.max(nextPlayTime, ac.currentTime + 0.08);
+  const now = ac.currentTime;
+  const dryFor = nextPlayTime ? now - nextPlayTime : 0;
+  if (dryFor > 0 && dryFor < PAUSE_S) {
+    underruns++;
+    underrunMs += dryFor * 1000;
+    lead = Math.min(LEAD_MAX, lead + LEAD_STEP);
+    lastLeadChange = Date.now();
+  } else if (Date.now() - lastLeadChange > 10_000 && lead > LEAD_MIN) {
+    lead = Math.max(LEAD_MIN, lead - LEAD_STEP / 2);
+    lastLeadChange = Date.now();
+  }
+  // Continue right after the queued audio, or (after running dry / a pause)
+  // start `lead` seconds from now so there's slack for the next chunk.
+  const at = Math.max(nextPlayTime, now + lead);
   src.start(at);
   nextPlayTime = at + buffer.duration;
+  reportPlayback();
+}
+
+function reportPlayback() {
+  if (Date.now() - lastReport < 1000) return;
+  lastReport = Date.now();
+  const sorted = [...deliveries].sort((a, b) => a - b);
+  toBridge({
+    type: 'playback',
+    underruns,
+    underrunMs: Math.round(underrunMs),
+    leadMs: Math.round(lead * 1000),
+    deliveryMs: sorted[sorted.length >> 1] ?? 0,
+  });
 }
 
 function onBridgeMessage(e: MessageEvent) {
   if (e.source !== window || !e.data?.[PAGE_TAG] || e.data.to !== 'page') return;
   const msg = e.data.msg as ToPage;
   if (msg.type === 'translating') setTranslating(msg.on);
-  else if (msg.type === 'audio') play(msg.data);
+  else if (msg.type === 'audio') play(msg.data, msg.sentAt);
 }
 
 function toBridge(msg: FromPage) {

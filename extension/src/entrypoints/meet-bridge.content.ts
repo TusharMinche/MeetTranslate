@@ -27,7 +27,7 @@ export default defineContentScript({
         stop();
         sendResponse(state);
       } else if (msg.type === 'start') {
-        start(msg.target).then(() => sendResponse(state));
+        start(msg.target, msg.voice, msg.chunkMs, msg.instruction).then(() => sendResponse(state));
         return true;
       }
     });
@@ -38,16 +38,19 @@ const state: BridgeState = {
   status: 'idle',
   target: null,
   micHooks: 0,
-  lags: [],
+  voice: '',
+  timings: { start: [], tail: [] },
+  playback: null,
   error: null,
   errorCode: null,
   lastCaption: { heard: '', said: '' },
 };
 let port: Browser.runtime.Port | null = null;
 
-async function start(target: string) {
+async function start(target: string, voice: string, chunkMs?: number, instruction?: string) {
   stop();
-  Object.assign(state, { status: 'starting', target, error: null, errorCode: null, lags: [] });
+  Object.assign(state, { status: 'starting', target, voice, error: null, errorCode: null, playback: null });
+  state.timings = { start: [], tail: [] };
   state.lastCaption = { heard: '', said: '' };
   const res = await browser.runtime.sendMessage({ type: 'ensure-offscreen' });
   if (!res?.ok) return fail(`Could not start the audio engine: ${res?.error ?? 'no reply'}`);
@@ -58,7 +61,7 @@ async function start(target: string) {
     port = null;
     if (state.status !== 'idle' && state.status !== 'error') fail('Audio engine disconnected.');
   });
-  port.postMessage({ type: 'start', target } satisfies ToOffscreen);
+  port.postMessage({ type: 'start', target, voice, chunkMs, instruction } satisfies ToOffscreen);
 }
 
 function onOffscreenMessage(msg: FromOffscreen) {
@@ -69,11 +72,11 @@ function onOffscreenMessage(msg: FromOffscreen) {
       toPage({ type: 'translating', on: true });
       break;
     case 'audio':
-      toPage({ type: 'audio', data: msg.data });
+      toPage({ type: 'audio', data: msg.data, sentAt: msg.sentAt });
       break;
-    case 'lag':
-      state.lags.push(msg.ms);
-      console.info(`[MeetTranslate] lag ${msg.ms} ms (utterance ${state.lags.length})`);
+    case 'timing':
+      state.timings[msg.kind].push(msg.ms);
+      console.info(`[MeetTranslate] ${msg.kind === 'start' ? 'start lag' : 'tail'} ${msg.ms} ms (utterance ${state.timings[msg.kind].length})`);
       break;
     case 'caption':
       if (msg.heard) state.lastCaption.heard = (state.lastCaption.heard + msg.heard).slice(-300);
@@ -105,6 +108,10 @@ function onPageMessage(e: MessageEvent) {
   if (e.source !== window || !e.data?.[PAGE_TAG] || e.data.to !== 'bridge') return;
   const msg = e.data.msg as FromPage;
   if (msg.type === 'mic-hooked') state.micHooks = msg.count;
+  else if (msg.type === 'playback') {
+    const { type: _, ...stats } = msg;
+    state.playback = stats;
+  }
 }
 
 function toPage(msg: ToPage) {

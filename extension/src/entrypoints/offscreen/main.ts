@@ -1,7 +1,7 @@
 import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai';
-import { INPUT_SAMPLE_RATE, MODEL } from '@/lib/config';
-import { LagMeter } from '@/lib/lag-meter';
-import { int16ToBase64, rms } from '@/lib/pcm';
+import { CHUNK_MS, INPUT_SAMPLE_RATE, MODEL } from '@/lib/config';
+import { LagMeter, type LagEvent } from '@/lib/lag-meter';
+import { int16ToBase64, rms, rmsBase64 } from '@/lib/pcm';
 import { PORT_OUTGOING, type FromOffscreen, type ToOffscreen } from '@/lib/protocol';
 
 /**
@@ -17,6 +17,23 @@ import { PORT_OUTGOING, type FromOffscreen, type ToOffscreen } from '@/lib/proto
  */
 const apiKey = import.meta.env.WXT_GEMINI_API_KEY as string | undefined;
 
+/**
+ * Debug trace for tests and DevTools (offscreen console → `__mtDebug`): when
+ * each translated chunk arrived and how long it plays. If chunks arrive slower
+ * than they play, gaps are the model's pacing, not our playback.
+ */
+const debug = {
+  arrivals: [] as { t: number; ms: number; level: number }[],
+  pcm: [] as string[],
+  reset() {
+    this.arrivals = [];
+    this.pcm = [];
+  },
+};
+(globalThis as unknown as { __mtDebug: typeof debug }).__mtDebug = debug;
+const DEBUG_MAX_CHUNKS = 3000; // a few minutes of audio
+const OUTPUT_SPEECH_LEVEL = 0.01;
+
 browser.runtime.onConnect.addListener((port) => {
   if (port.name !== PORT_OUTGOING) return;
   let translator: OutgoingTranslator | null = null;
@@ -30,7 +47,7 @@ browser.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener((msg: ToOffscreen) => {
     if (msg.type !== 'start') return;
     translator?.stop();
-    translator = new OutgoingTranslator(msg.target, send);
+    translator = new OutgoingTranslator(msg.target, msg.voice, msg.chunkMs ?? CHUNK_MS, msg.instruction ?? '', send);
     translator.start().catch((e) => {
       translator?.stop();
       send(describeError(e));
@@ -45,12 +62,18 @@ class OutgoingTranslator {
   private node: AudioWorkletNode | null = null;
   private session: Session | null = null;
   private stopped = false;
-  private lag = new LagMeter();
+  private lag: LagMeter;
 
   constructor(
     private target: string,
+    private voice: string,
+    private chunkMs: number,
+    private instruction: string,
     private send: (m: FromOffscreen) => void,
-  ) {}
+  ) {
+    this.lag = new LagMeter(chunkMs);
+    debug.reset();
+  }
 
   async start() {
     if (!apiKey) throw new Error('No API key: set WXT_GEMINI_API_KEY in extension/.env.local and rebuild.');
@@ -72,6 +95,16 @@ class OutgoingTranslator {
         // echoTargetLanguage: false → if I already speak the target language
         // the model stays silent instead of repeating me.
         translationConfig: { targetLanguageCode: this.target, echoTargetLanguage: false },
+        // No voice → the model imitates the speaker ("instant voice
+        // replication"). A preset voice is steadier but isn't you.
+        ...(this.voice && {
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.voice } } },
+        }),
+        // Audio-only Live sessions end after ~15 min; a sliding context
+        // window lets them run indefinitely (translation needs little context).
+        contextWindowCompression: { slidingWindow: {} },
+        // Only translation guidance is honoured (glossary, register).
+        ...(this.instruction && { systemInstruction: this.instruction }),
       },
       callbacks: {
         onmessage: (m) => this.onModelMessage(m),
@@ -89,7 +122,7 @@ class OutgoingTranslator {
     await this.ctx.audioWorklet.addModule(browser.runtime.getURL('/pcm-capture.js'));
     await this.ctx.resume();
     const source = this.ctx.createMediaStreamSource(this.stream);
-    this.node = new AudioWorkletNode(this.ctx, 'pcm-capture');
+    this.node = new AudioWorkletNode(this.ctx, 'pcm-capture', { processorOptions: { chunkMs: this.chunkMs } });
     this.node.port.onmessage = (e: MessageEvent<ArrayBuffer>) => this.onMicChunk(e.data);
     source.connect(this.node);
     // Keep the worklet in the rendered graph without playing the mic aloud.
@@ -97,13 +130,15 @@ class OutgoingTranslator {
     mute.gain.value = 0;
     this.node.connect(mute).connect(this.ctx.destination);
 
-    console.info('[MeetTranslate] outgoing translation → %s, context %s', this.target, this.ctx.state);
+    console.info(
+      `[MeetTranslate] outgoing → ${this.target}, voice ${this.voice || 'replication'}, ${this.chunkMs} ms chunks, context ${this.ctx.state}`,
+    );
     this.send({ type: 'ready' });
   }
 
   private onMicChunk(buf: ArrayBuffer) {
     if (this.stopped || !this.session) return;
-    this.lag.onMic(rms(new Int16Array(buf)), performance.now());
+    this.report(this.lag.onMic(rms(new Int16Array(buf)), performance.now()));
     this.session.sendRealtimeInput({
       audio: { data: int16ToBase64(buf), mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}` },
     });
@@ -113,17 +148,29 @@ class OutgoingTranslator {
     const c = m.serverContent;
     if (!c) return;
     for (const p of c.modelTurn?.parts ?? []) {
-      if (!p.inlineData?.data) continue;
-      const ms = this.lag.onTranslatedAudio(performance.now());
-      if (ms !== null) {
-        console.info('[MeetTranslate] lag %d ms', ms);
-        this.send({ type: 'lag', ms });
+      const data = p.inlineData?.data;
+      if (!data) continue;
+      const now = performance.now();
+      const level = rmsBase64(data);
+      // The model may stream silent audio between phrases; only audible
+      // chunks count as "translation is speaking" for the timings.
+      if (level >= OUTPUT_SPEECH_LEVEL) this.report(this.lag.onTranslatedAudio(now));
+      if (debug.arrivals.length < DEBUG_MAX_CHUNKS) {
+        // base64 length * 3/4 = bytes; 2 bytes per sample at 24 kHz.
+        debug.arrivals.push({ t: Math.round(now), ms: (data.length * 0.75) / 2 / 24, level: +level.toFixed(4) });
+        debug.pcm.push(data);
       }
-      this.send({ type: 'audio', data: p.inlineData.data });
+      this.send({ type: 'audio', data, sentAt: Date.now() });
     }
     const heard = c.inputTranscription?.text;
     const said = c.outputTranscription?.text;
     if (heard || said) this.send({ type: 'caption', heard, said });
+  }
+
+  private report(e: LagEvent | null) {
+    if (!e) return;
+    console.info(`[MeetTranslate] ${e.kind} ${e.ms} ms`);
+    this.send({ type: 'timing', kind: e.kind, ms: e.ms });
   }
 
   stop() {

@@ -8,6 +8,7 @@
       h1 { font-size: 15px; margin: 0 0 8px; }
       label { display: block; margin: 8px 0 4px; }
       input { width: 80px; padding: 4px; font: inherit; }
+      select { width: 100%; padding: 4px; font: inherit; }
       button { font: inherit; padding: 6px 12px; margin-top: 10px; cursor: pointer; }
       .row { margin: 4px 0; }
       .muted { color: #666; }
@@ -17,15 +18,18 @@
     </style>
   </head>
   <body>
-    <h1>MeetTranslate <span class="muted">· step 1, outgoing</span></h1>
+    <h1>MeetTranslate <span class="muted">· outgoing</span></h1>
     <div id="no-meet" hidden>Open this popup on a <b>meet.google.com</b> tab. If Meet is already open, reload that tab once after installing the extension.</div>
     <div id="main" hidden>
       <label for="target">They should hear (language code)</label>
       <input id="target" placeholder="en" />
       <span class="muted">e.g. en, hi, mr</span>
+      <label for="voice">Voice they hear</label>
+      <select id="voice"></select>
       <div class="row">Status: <b id="status"></b></div>
       <div class="row muted" id="hooks"></div>
       <div class="row" id="lag"></div>
+      <div class="row muted" id="playback"></div>
       <div class="row err" id="error"></div>
       <button id="perm" hidden>Allow microphone</button>
       <button id="toggle"></button>
