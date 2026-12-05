@@ -125,8 +125,14 @@ try {
   const before = await page.evaluate(() => window.__levels.splice(0));
   await page.evaluate(() => window.__rec.start(1000));
   console.log(`start (${tag}) →`, (await send({ type: 'start', target, voice, chunkMs, instruction })).status);
+  // DROP_AT=<s> kills the Gemini connection at that point to test reconnecting.
+  const dropAt = Number(process.env.DROP_AT ?? 0);
   for (let i = 1; i <= RUN_S / 10; i++) {
     await sleep(10_000);
+    if (dropAt && i * 10 === dropAt) {
+      console.log(`t+${dropAt}s: dropping the Gemini connection`);
+      await off.evaluate(() => __mtDebug.dropSession());
+    }
     const s = await send({ type: 'status' });
     console.log(`t+${i * 10}s`, s.status, 'start', JSON.stringify(s.timings.start), 'tail', JSON.stringify(s.timings.tail), s.error ?? '');
   }

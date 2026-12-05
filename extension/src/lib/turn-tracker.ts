@@ -172,10 +172,15 @@ function finish(t: OpenTurn): Turn {
   return {
     speechStart: t.speechStart,
     speechEnd: t.speechEnd,
-    heard: t.heard.trim(),
-    said: t.said.trim(),
+    heard: clean(t.heard),
+    said: clean(t.said),
     firstArrival: t.firstArrival,
     playStart: t.playStart,
     playEnd: t.playEnd,
   };
+}
+
+/** Drops internal markers the model sometimes puts in transcripts, e.g. "[catch-up>" after a resumed session. */
+function clean(text: string): string {
+  return text.replace(/\[[\w-]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }

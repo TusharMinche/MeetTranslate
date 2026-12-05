@@ -25,6 +25,7 @@ const apiKey = import.meta.env.WXT_GEMINI_API_KEY as string | undefined;
 const debug = {
   arrivals: [] as { t: number; ms: number; level: number }[],
   pcm: [] as string[],
+  dropSession: () => {},
   reset() {
     this.arrivals = [];
     this.pcm = [];
@@ -59,13 +60,32 @@ browser.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => translator?.stop());
 });
 
+/**
+ * Reconnect policy. Preview Live sessions drop now and then (close code 1006
+ * seen several times a day), connections end after ~10 min anyway (the server
+ * warns with goAway first), so the session is replaceable while the mic and
+ * the Meet stream keep running.
+ */
+const RETRY_DELAYS_MS = [0, 500, 1000, 2000, 4000, 8000];
+/** Mic audio kept while disconnected and sent once reconnected (100 ms chunks). */
+const BUFFER_MAX_MS = 3000;
+
 class OutgoingTranslator {
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
   private node: AudioWorkletNode | null = null;
   private session: Session | null = null;
+  /** Bumped per session, so callbacks from a replaced session are ignored. */
+  private generation = 0;
+  private reconnecting = false;
+  /** Mic chunks (base64) captured while there's no session. */
+  private pending: string[] = [];
+  /** Latest session-resumption handle: lets a new connection continue the old session's context. */
+  private resumeHandle: string | undefined;
+  private resumptionSupported = true;
   private stopped = false;
   private turns: TurnTracker;
+  private ai: GoogleGenAI | null = null;
 
   constructor(
     private target: string,
@@ -76,6 +96,8 @@ class OutgoingTranslator {
   ) {
     this.turns = new TurnTracker(chunkMs);
     debug.reset();
+    // Tests (and you, from the offscreen console) can simulate a dropped connection.
+    debug.dropSession = () => this.session?.close();
   }
 
   async start() {
@@ -88,35 +110,8 @@ class OutgoingTranslator {
     });
 
     // 2. Connect to the model before sending audio.
-    const ai = new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1beta' } });
-    this.session = await ai.live.connect({
-      model: MODEL,
-      config: {
-        responseModalities: [Modality.AUDIO],
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-        // echoTargetLanguage: false → if I already speak the target language
-        // the model stays silent instead of repeating me.
-        translationConfig: { targetLanguageCode: this.target, echoTargetLanguage: false },
-        // No voice → the model imitates the speaker ("instant voice
-        // replication"). A preset voice is steadier but isn't you.
-        ...(this.voice && {
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.voice } } },
-        }),
-        // Audio-only Live sessions end after ~15 min; a sliding context
-        // window lets them run indefinitely (translation needs little context).
-        contextWindowCompression: { slidingWindow: {} },
-        // Only translation guidance is honoured (glossary, register).
-        ...(this.instruction && { systemInstruction: this.instruction }),
-      },
-      callbacks: {
-        onmessage: (m) => this.onModelMessage(m),
-        onerror: (e) => this.send({ type: 'error', message: `Gemini error: ${e.message ?? e.type}` }),
-        onclose: (e) => {
-          if (!this.stopped) this.send({ type: 'closed', reason: `${e.code} ${e.reason ?? ''}`.trim() });
-        },
-      },
-    });
+    this.ai = new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1beta' } });
+    this.session = await this.openSession();
     if (this.stopped) return this.session.close();
 
     // 3. Mic → 16 kHz worklet → model. A 16 kHz context makes Chrome do the
@@ -139,15 +134,121 @@ class OutgoingTranslator {
     this.send({ type: 'ready' });
   }
 
-  private onMicChunk(buf: ArrayBuffer) {
-    if (this.stopped || !this.session) return;
-    this.report(this.turns.onMic(rms(new Int16Array(buf)), Date.now()));
-    this.session.sendRealtimeInput({
-      audio: { data: int16ToBase64(buf), mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}` },
+  /** Opens a Live session. Its callbacks only act while it is the current one. */
+  private async openSession(): Promise<Session> {
+    const gen = ++this.generation;
+    const isCurrent = () => gen === this.generation && !this.stopped;
+    return this.ai!.live.connect({
+      model: MODEL,
+      config: {
+        responseModalities: [Modality.AUDIO],
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        // echoTargetLanguage: false → if I already speak the target language
+        // the model stays silent instead of repeating me.
+        translationConfig: { targetLanguageCode: this.target, echoTargetLanguage: false },
+        // No voice → the model imitates the speaker ("instant voice
+        // replication"). A preset voice is steadier but isn't you.
+        ...(this.voice && {
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.voice } } },
+        }),
+        // Audio-only Live sessions end after ~15 min; a sliding context
+        // window lets them run indefinitely (translation needs little context).
+        contextWindowCompression: { slidingWindow: {} },
+        // Ask for resumption handles; reconnect with the latest one.
+        ...(this.resumptionSupported && { sessionResumption: { handle: this.resumeHandle } }),
+        // Only translation guidance is honoured (glossary, register).
+        ...(this.instruction && { systemInstruction: this.instruction }),
+      },
+      callbacks: {
+        // Messages from a session being replaced are still valid translation.
+        onmessage: (m) => !this.stopped && this.onModelMessage(m, isCurrent()),
+        onerror: (e) => console.warn('[MeetTranslate] Gemini error', e.message ?? e.type),
+        onclose: (e) => {
+          if (!isCurrent()) return;
+          const reason = `${e.code}${e.reason ? ` ${e.reason}` : ''}`;
+          console.warn(`[MeetTranslate] session closed: ${reason}`);
+          this.session = null;
+          void this.reconnect(`connection closed (${reason})`);
+        },
+      },
     });
   }
 
-  private onModelMessage(m: LiveServerMessage) {
+  /**
+   * Replace the session. Retries with backoff; mic audio is buffered
+   * meanwhile. On goAway the old session keeps working until the new one is
+   * ready, so nothing is lost.
+   */
+  private async reconnect(why: string) {
+    if (this.reconnecting || this.stopped) return;
+    this.reconnecting = true;
+    const t0 = Date.now();
+    let lastError = why;
+    for (let attempt = 0; attempt < RETRY_DELAYS_MS.length && !this.stopped; attempt++) {
+      if (RETRY_DELAYS_MS[attempt]) await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+      if (this.stopped) break;
+      this.send({ type: 'reconnecting', attempt: attempt + 1, reason: why });
+      try {
+        const next = await this.openSession();
+        if (this.stopped) {
+          next.close();
+          break;
+        }
+        const old = this.session;
+        this.session = next;
+        try {
+          old?.close(); // goAway case: retire the old connection
+        } catch {
+          /* already closed */
+        }
+        for (const data of this.pending.splice(0)) this.sendAudio(data);
+        const ms = Date.now() - t0;
+        console.info(`[MeetTranslate] reconnected in ${ms} ms (${why})`);
+        this.send({ type: 'reconnected', ms, reason: why, resumed: !!this.resumeHandle });
+        this.reconnecting = false;
+        return;
+      } catch (e) {
+        lastError = (e as Error)?.message ?? String(e);
+        console.warn(`[MeetTranslate] reconnect attempt ${attempt + 1} failed: ${lastError}`);
+        // A stale or unsupported handle can make every attempt fail: drop it.
+        if (this.resumeHandle) this.resumeHandle = undefined;
+        else if (attempt >= 1) this.resumptionSupported = false;
+      }
+    }
+    this.reconnecting = false;
+    if (!this.stopped) this.send({ type: 'error', message: `Lost the translator and could not reconnect: ${lastError}` });
+  }
+
+  private onMicChunk(buf: ArrayBuffer) {
+    if (this.stopped) return;
+    this.report(this.turns.onMic(rms(new Int16Array(buf)), Date.now()));
+    const data = int16ToBase64(buf);
+    // During a goAway handover the old session still works, so keep using it.
+    if (this.session) this.sendAudio(data);
+    else {
+      this.pending.push(data);
+      const max = Math.ceil(BUFFER_MAX_MS / this.chunkMs);
+      if (this.pending.length > max) this.pending.splice(0, this.pending.length - max);
+    }
+  }
+
+  private sendAudio(data: string) {
+    try {
+      this.session?.sendRealtimeInput({ audio: { data, mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}` } });
+    } catch {
+      /* socket closing; onclose will reconnect */
+    }
+  }
+
+  private onModelMessage(m: LiveServerMessage, fromCurrent: boolean) {
+    if (fromCurrent && m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) {
+      this.resumeHandle = m.sessionResumptionUpdate.newHandle;
+    }
+    if (fromCurrent && m.goAway) {
+      console.info(`[MeetTranslate] server goAway (time left ${m.goAway.timeLeft ?? '?'})`);
+      void this.reconnect('server asked to reconnect (goAway)');
+    }
     const c = m.serverContent;
     if (!c) return;
     for (const p of c.modelTurn?.parts ?? []) {
@@ -186,8 +287,8 @@ class OutgoingTranslator {
 
   stop() {
     if (this.stopped) return;
-    this.stopped = true;
     this.report(this.turns.closeAll());
+    this.stopped = true;
     this.node?.port.close();
     this.node?.disconnect();
     this.stream?.getTracks().forEach((t) => t.stop());

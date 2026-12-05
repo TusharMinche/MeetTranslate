@@ -20,6 +20,10 @@ export function formatLog(entries: LogEntry[], now = Date.now()): string {
   const tails: number[] = [];
   let n = 0;
   for (const e of entries) {
+    if (e.kind === 'event') {
+      out.push(`  ⚠ ${clock(e.at)}  ${e.text}`, '');
+      continue;
+    }
     if (e.kind === 'session') {
       n = 0;
       out.push(`══ Session started ${clock(e.at, false)} · they hear: ${e.target} · voice: ${e.voice || 'your own (replication)'} ══`, '');

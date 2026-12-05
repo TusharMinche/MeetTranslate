@@ -29,8 +29,11 @@ function render() {
   $('no-meet').hidden = !!state;
   $('main').hidden = !state;
   if (!state) return;
-  const running = state.status === 'starting' || state.status === 'translating';
-  $('status').textContent = state.status + (running && state.target ? ` → ${state.target}` : '');
+  const running = state.status === 'starting' || state.status === 'translating' || state.status === 'reconnecting';
+  $('status').textContent =
+    state.status +
+    (running && state.target ? ` → ${state.target}` : '') +
+    (state.reconnects ? ` · reconnected ${state.reconnects}×` : '');
   $('hooks').textContent = state.micHooks
     ? `Meet's mic is routed through the extension (${state.micHooks} stream${state.micHooks > 1 ? 's' : ''}).`
     : "Meet hasn't opened the mic yet. Reload the Meet tab if it already has.";
@@ -58,7 +61,7 @@ function median(xs: number[]) {
 }
 
 $('toggle').addEventListener('click', async () => {
-  const running = state?.status === 'starting' || state?.status === 'translating';
+  const running = state?.status === 'starting' || state?.status === 'translating' || state?.status === 'reconnecting';
   const code = target.value.trim() || DEFAULT_TARGET_LANGUAGE;
   localStorage.setItem('target', code);
   localStorage.setItem('voice', voice.value);

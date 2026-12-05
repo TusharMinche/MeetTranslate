@@ -20,7 +20,9 @@ export type PopupRequest =
   | { type: 'stop' };
 
 export interface BridgeState {
-  status: 'idle' | 'starting' | 'translating' | 'error';
+  status: 'idle' | 'starting' | 'translating' | 'reconnecting' | 'error';
+  /** Successful reconnects this session. */
+  reconnects: number;
   target: string | null;
   /** How many Meet mic streams the page script has replaced so far. */
   micHooks: number;
@@ -51,7 +53,8 @@ export type BackgroundRequest = { type: 'ensure-offscreen' };
 export const LOG_KEY = 'conversationLog';
 export type LogEntry =
   | { kind: 'session'; at: number; target: string; voice: string }
-  | ({ kind: 'turn' } & Turn);
+  | ({ kind: 'turn' } & Turn)
+  | { kind: 'event'; at: number; text: string };
 
 // bridge ⇄ offscreen over the port
 export type ToOffscreen =
@@ -66,6 +69,8 @@ export type FromOffscreen =
   | { type: 'audio'; data: string; sentAt: number; turnId: number | null }
   | { type: 'turn'; turn: Turn }
   | { type: 'caption'; heard?: string; said?: string }
+  | { type: 'reconnecting'; attempt: number; reason: string }
+  | { type: 'reconnected'; ms: number; reason: string; resumed: boolean }
   | { type: 'error'; message: string; code?: 'mic-permission' }
   | { type: 'closed'; reason: string };
 

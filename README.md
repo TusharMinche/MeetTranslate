@@ -120,6 +120,12 @@ What this shows:
 
 - **Mic choice:** the offscreen document uses the system default mic, not the one picked in Meet's settings.
 - **Meet's mute:** muting in Meet silences the translated track, but the translator keeps running and using quota.
-- **No reconnects:** the session isn't reconnected when it drops (step 4). Sliding-window compression is on, which lifts the 15-minute audio-session limit, but the roughly 10-minute connection lifetime still applies.
+- **Reconnects:** if the Gemini connection drops, or the server sends `goAway` before its roughly 10-minute connection limit, the extension reconnects automatically.
+  - It retries with backoff (0, 0.5, 1, 2, 4, 8 s) and resumes the session with the latest resumption handle.
+  - Mic audio from the gap (up to 3 s) is buffered and sent once it's back.
+  - A forced drop in `pnpm e2e` (`DROP_AT=20`) reconnected in 1.2 s.
+  - The sentence in progress at the moment of the drop can lose its first half.
+  - Reconnects appear in the popup and as ⚠ lines in the log.
+  - In the offscreen console, `__mtDebug.dropSession()` simulates a drop.
 - **No echo guard:** headphones are required.
 - **Device label:** Meet sees the mic as "MediaStreamAudioDestinationNode".

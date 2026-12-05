@@ -41,6 +41,7 @@ const state: BridgeState = {
   status: 'idle',
   target: null,
   micHooks: 0,
+  reconnects: 0,
   voice: '',
   timings: { start: [], tail: [] },
   playback: null,
@@ -52,7 +53,7 @@ let port: Browser.runtime.Port | null = null;
 
 async function start(target: string, voice: string, chunkMs?: number, instruction?: string) {
   stop();
-  Object.assign(state, { status: 'starting', target, voice, error: null, errorCode: null, playback: null });
+  Object.assign(state, { status: 'starting', target, voice, error: null, errorCode: null, playback: null, reconnects: 0 });
   state.timings = { start: [], tail: [] };
   state.lastCaption = { heard: '', said: '' };
   const res = await browser.runtime.sendMessage({ type: 'ensure-offscreen' });
@@ -97,6 +98,19 @@ function onTurn(turn: Turn) {
 
 function onOffscreenMessage(msg: FromOffscreen) {
   switch (msg.type) {
+    case 'reconnecting':
+      state.status = 'reconnecting';
+      if (msg.attempt === 1) void appendLog({ kind: 'event', at: Date.now(), text: `Translator ${msg.reason}; reconnecting…` });
+      break;
+    case 'reconnected':
+      state.status = 'translating';
+      state.reconnects++;
+      void appendLog({
+        kind: 'event',
+        at: Date.now(),
+        text: `Reconnected in ${(msg.ms / 1000).toFixed(1)} s${msg.resumed ? ' (session resumed)' : ''}. Speech during the gap was buffered and sent.`,
+      });
+      break;
     case 'ready':
       state.status = 'translating';
       // Only now cut the real mic, so there's no dead air while connecting.
@@ -113,6 +127,7 @@ function onOffscreenMessage(msg: FromOffscreen) {
       if (msg.said) state.lastCaption.said = (state.lastCaption.said + msg.said).slice(-300);
       break;
     case 'error':
+      void appendLog({ kind: 'event', at: Date.now(), text: `Stopped: ${msg.message}` });
       fail(msg.message, msg.code);
       break;
     case 'closed':
