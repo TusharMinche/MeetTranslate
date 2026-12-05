@@ -9,9 +9,35 @@ import { LOG_KEY, type BridgeState, type LogEntry, type PopupRequest } from '@/l
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const target = $<HTMLInputElement>('target');
 target.value = localStorage.getItem('target') ?? DEFAULT_TARGET_LANGUAGE;
+
+// Voice: a switch between my own voice (the model copies it, id '') and a
+// professional preset picked below. Changing either during a call switches
+// the voice live.
 const voice = $<HTMLSelectElement>('voice');
 for (const v of VOICE_CHOICES) voice.add(new Option(v.label, v.id));
-voice.value = localStorage.getItem('voice') ?? DEFAULT_VOICE;
+const myVoice = $<HTMLInputElement>('my-voice');
+const savedPreset = localStorage.getItem('preset') ?? localStorage.getItem('voice');
+voice.value = savedPreset || DEFAULT_VOICE;
+myVoice.checked = localStorage.getItem('myVoice') === '1';
+const chosenVoice = () => (myVoice.checked ? '' : voice.value);
+
+function renderVoiceHelp() {
+  voice.disabled = myVoice.checked;
+  $('voice-help').textContent = myVoice.checked
+    ? 'They hear your own voice and tone. The delay varies more.'
+    : 'They hear a steady professional voice.';
+}
+
+async function onVoiceChange() {
+  localStorage.setItem('myVoice', myVoice.checked ? '1' : '0');
+  localStorage.setItem('preset', voice.value);
+  renderVoiceHelp();
+  if (isRunning()) state = await ask({ type: 'set-voice', voice: chosenVoice() });
+  render();
+}
+myVoice.addEventListener('change', onVoiceChange);
+voice.addEventListener('change', onVoiceChange);
+renderVoiceHelp();
 
 let tabId: number | undefined;
 let state: BridgeState | null = null;
@@ -25,14 +51,19 @@ async function ask(req: PopupRequest): Promise<BridgeState | null> {
   }
 }
 
+function isRunning() {
+  return state?.status === 'starting' || state?.status === 'translating' || state?.status === 'reconnecting';
+}
+
 function render() {
   $('no-meet').hidden = !!state;
   $('main').hidden = !state;
   if (!state) return;
-  const running = state.status === 'starting' || state.status === 'translating' || state.status === 'reconnecting';
+  const running = isRunning();
   $('status').textContent =
     state.status +
     (running && state.target ? ` → ${state.target}` : '') +
+    (running ? ` · ${state.voice ? state.voice : 'your voice'}` : '') +
     (state.reconnects ? ` · reconnected ${state.reconnects}×` : '');
   $('hooks').textContent = state.micHooks
     ? `Meet's mic is routed through the extension (${state.micHooks} stream${state.micHooks > 1 ? 's' : ''}).`
@@ -49,7 +80,7 @@ function render() {
   $('error').textContent = state.error ?? '';
   $('perm').hidden = state.errorCode !== 'mic-permission';
   $('toggle').textContent = running ? 'Stop' : 'Start translating';
-  target.disabled = voice.disabled = running;
+  target.disabled = running;
   const { heard, said } = state.lastCaption;
   $('caption').hidden = !heard && !said;
   $('caption').textContent = `Heard: ${heard}\nSaid: ${said}`;
@@ -61,11 +92,9 @@ function median(xs: number[]) {
 }
 
 $('toggle').addEventListener('click', async () => {
-  const running = state?.status === 'starting' || state?.status === 'translating' || state?.status === 'reconnecting';
   const code = target.value.trim() || DEFAULT_TARGET_LANGUAGE;
   localStorage.setItem('target', code);
-  localStorage.setItem('voice', voice.value);
-  state = await ask(running ? { type: 'stop' } : { type: 'start', target: code, voice: voice.value });
+  state = await ask(isRunning() ? { type: 'stop' } : { type: 'start', target: code, voice: chosenVoice() });
   render();
 });
 
@@ -100,6 +129,12 @@ void renderLogCount();
 const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
 tabId = tab?.id;
 state = await ask({ type: 'status' });
+// Reopening the popup mid-call: show the voice that's actually in use.
+if (isRunning() && state) {
+  myVoice.checked = state.voice === '';
+  if (state.voice) voice.value = state.voice;
+  renderVoiceHelp();
+}
 render();
 // Poll while open so lag and captions update live.
 setInterval(async () => {

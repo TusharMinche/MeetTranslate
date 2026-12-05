@@ -129,6 +129,11 @@ try {
   const dropAt = Number(process.env.DROP_AT ?? 0);
   for (let i = 1; i <= RUN_S / 10; i++) {
     await sleep(10_000);
+    // SWITCH_VOICE_AT=<s> switches to my own voice mid-call, like the popup's switch.
+    if (Number(process.env.SWITCH_VOICE_AT) === i * 10) {
+      console.log(`t+${i * 10}s: switching to my own voice`);
+      await send({ type: 'set-voice', voice: '' });
+    }
     if (dropAt && i * 10 === dropAt) {
       console.log(`t+${dropAt}s: dropping the Gemini connection`);
       await off.evaluate(() => __mtDebug.dropSession());
@@ -179,6 +184,15 @@ try {
     said: s.lastCaption.said.slice(-160),
     error: s.error,
   }, null, 1));
+  if (process.env.POPUP_SHOT) {
+    // Screenshot the popup UI (shown as if on a Meet tab).
+    const pop = await browser.newPage();
+    await pop.setViewport({ width: 324, height: 520 });
+    await pop.goto(new URL('/popup.html', sw.url()).href);
+    await pop.evaluate(() => { document.getElementById('main').hidden = false; document.getElementById('no-meet').hidden = true; });
+    await pop.click('.switch');
+    await pop.screenshot({ path: `${root}.output/e2e/popup.png` });
+  }
   await send({ type: 'stop' });
   await sleep(1500); // the last turn is flushed to the log on stop
   const { formatLog } = await import('../src/lib/log-format.ts');

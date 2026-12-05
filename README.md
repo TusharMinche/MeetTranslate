@@ -52,12 +52,17 @@ You need **headphones**. Without them the mic hears the call audio, and there's 
    - **Second device (best):** join the same meeting from your phone or another laptop. That's the other person.
    - **Same laptop:** open a second Chrome profile *without* the extension (profile menu → Add), join the same meeting there and **mute its mic**. You'll hear "the other person's side" in your headphones from that profile's tab.
 4. **Reload the Meet tab in your main profile** if it was open before you loaded the extension. The page script must run before Meet's code. Join the call. The popup should say *"Meet's mic is routed through the extension"*.
-5. **Pick the target and start.** Speak Marathi or Hindi with target `en`, or speak English with target `hi` / `mr`. Press **Start translating**, talk, and **pause ≥ 1.2 s between sentences** (each pause starts a new lag measurement).
-6. **Read the lag.** The popup shows the median **start lag** (you start talking → translation starts) and the **tail** (you stop → translation finishes), plus playback stats (buffer size, stutters). Logs:
+5. **Pick the voice.** The **My own voice** switch decides what the other person hears:
+   - **Off:** a steady professional preset, picked below it (default Achird, male).
+   - **On:** the model copies your voice and tone as you speak. In tests its delay was about 1 s longer and less steady.
+
+   You can flip the switch, or change the preset, **during a call**. The voice is fixed for each Gemini connection, so the extension opens a new connection with the new voice and hands over to it, which took 0.6 s in testing. Flip it between sentences: a sentence being spoken at that moment gets cut off.
+6. **Pick the target and start.** Speak Marathi or Hindi with target `en`, or speak English with target `hi` / `mr`. Press **Start translating**, talk, and **pause ≥ 1.2 s between sentences** (each pause starts a new lag measurement).
+7. **Read the lag.** The popup shows the median **start lag** (you start talking → translation starts) and the **tail** (you stop → translation finishes), plus playback stats (buffer size, stutters). Logs:
    - the Meet tab's DevTools console, filtered by `MeetTranslate`: `start lag 2540 ms (utterance 1)`;
    - the offscreen console: `chrome://extensions` → MeetTranslate → *Inspect views: offscreen.html*.
-7. **Stop** in the popup puts your real mic back in Meet.
-8. **Download the conversation log** with the popup's *Download log (.txt)* button. It works on any tab, even after the Meet tab is closed. *Clear* empties it. For every sentence (a "turn") it shows:
+8. **Stop** in the popup puts your real mic back in Meet.
+9. **Download the conversation log** with the popup's *Download log (.txt)* button. It works on any tab, even after the Meet tab is closed. *Clear* empties it. For every sentence (a "turn") it shows:
    - when you started and stopped speaking, and what you said;
    - when the translation started and stopped going into Meet, and the English text;
    - the delay: how long after you *started* the translation began, and how long after you *stopped* it finished;

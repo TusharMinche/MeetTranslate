@@ -29,6 +29,10 @@ export default defineContentScript({
       else if (msg.type === 'stop') {
         stop();
         sendResponse(state);
+      } else if (msg.type === 'set-voice') {
+        state.voice = msg.voice;
+        port?.postMessage({ type: 'set-voice', voice: msg.voice } satisfies ToOffscreen);
+        sendResponse(state);
       } else if (msg.type === 'start') {
         start(msg.target, msg.voice, msg.chunkMs, msg.instruction).then(() => sendResponse(state));
         return true;
@@ -109,6 +113,13 @@ function onOffscreenMessage(msg: FromOffscreen) {
         kind: 'event',
         at: Date.now(),
         text: `Reconnected in ${(msg.ms / 1000).toFixed(1)} s${msg.resumed ? ' (session resumed)' : ''}. Speech during the gap was buffered and sent.`,
+      });
+      break;
+    case 'voice-changed':
+      void appendLog({
+        kind: 'event',
+        at: Date.now(),
+        text: `Voice switched to ${msg.voice ? `preset "${msg.voice}"` : 'your own voice'} (took ${(msg.ms / 1000).toFixed(1)} s).`,
       });
       break;
     case 'ready':

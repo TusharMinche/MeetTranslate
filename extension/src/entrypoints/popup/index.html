@@ -15,6 +15,14 @@
       .err { color: #b3261e; }
       .caption { background: #f3f3f3; padding: 6px; border-radius: 4px; margin-top: 6px; white-space: pre-wrap; }
       [hidden] { display: none !important; }
+      .voice-row { display: flex; align-items: center; gap: 8px; margin: 10px 0 4px; }
+      .switch { position: relative; width: 36px; height: 20px; flex: none; }
+      .switch input { opacity: 0; width: 0; height: 0; }
+      .slider { position: absolute; inset: 0; background: #bbb; border-radius: 20px; cursor: pointer; transition: background 0.15s; }
+      .slider::before { content: ''; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px; background: #fff; border-radius: 50%; transition: transform 0.15s; }
+      .switch input:checked + .slider { background: #1a73e8; }
+      .switch input:checked + .slider::before { transform: translateX(16px); }
+      .switch input:focus-visible + .slider { outline: 2px solid #1a73e8; outline-offset: 2px; }
     </style>
   </head>
   <body>
@@ -24,7 +32,12 @@
       <label for="target">They should hear (language code)</label>
       <input id="target" placeholder="en" />
       <span class="muted">e.g. en, hi, mr</span>
-      <label for="voice">Voice they hear</label>
+      <div class="voice-row">
+        <label class="switch"><input type="checkbox" id="my-voice" /><span class="slider"></span></label>
+        <label for="my-voice" style="margin: 0"><b>My own voice</b></label>
+      </div>
+      <div class="muted" id="voice-help"></div>
+      <label for="voice">Professional voice</label>
       <select id="voice"></select>
       <div class="row">Status: <b id="status"></b></div>
       <div class="row muted" id="hooks"></div>

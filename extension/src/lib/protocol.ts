@@ -17,7 +17,9 @@ export const PAGE_TAG = '__meetTranslate';
 export type PopupRequest =
   | { type: 'status' }
   | { type: 'start'; target: string; voice: string; chunkMs?: number; instruction?: string }
-  | { type: 'stop' };
+  | { type: 'stop' }
+  /** Change the voice mid-call ('' = my own voice). */
+  | { type: 'set-voice'; voice: string };
 
 export interface BridgeState {
   status: 'idle' | 'starting' | 'translating' | 'reconnecting' | 'error';
@@ -62,7 +64,8 @@ export type ToOffscreen =
   /** Audible translation played into Meet from `start` to `end` (wall ms). */
   | { type: 'played'; turnId: number; start: number; end: number }
   /** Finish the open turn, send it, then disconnect. */
-  | { type: 'stop' };
+  | { type: 'stop' }
+  | { type: 'set-voice'; voice: string };
 export type FromOffscreen =
   | { type: 'ready' }
   /** base64 PCM16 @ 24 kHz; sentAt = Date.now(); turnId = owning turn, null if silent. */
@@ -71,6 +74,7 @@ export type FromOffscreen =
   | { type: 'caption'; heard?: string; said?: string }
   | { type: 'reconnecting'; attempt: number; reason: string }
   | { type: 'reconnected'; ms: number; reason: string; resumed: boolean }
+  | { type: 'voice-changed'; voice: string; ms: number }
   | { type: 'error'; message: string; code?: 'mic-permission' }
   | { type: 'closed'; reason: string };
 

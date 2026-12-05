@@ -46,6 +46,7 @@ browser.runtime.onConnect.addListener((port) => {
   };
   port.onMessage.addListener((msg: ToOffscreen) => {
     if (msg.type === 'played') return translator?.onPlayed(msg.turnId, msg.start, msg.end);
+    if (msg.type === 'set-voice') return translator?.setVoice(msg.voice);
     if (msg.type === 'stop') {
       translator?.stop(); // sends the last open turn
       return port.disconnect();
@@ -180,7 +181,7 @@ class OutgoingTranslator {
    * meanwhile. On goAway the old session keeps working until the new one is
    * ready, so nothing is lost.
    */
-  private async reconnect(why: string) {
+  private async reconnect(why: string, kind: 'drop' | 'voice' = 'drop') {
     if (this.reconnecting || this.stopped) return;
     this.reconnecting = true;
     const t0 = Date.now();
@@ -188,7 +189,7 @@ class OutgoingTranslator {
     for (let attempt = 0; attempt < RETRY_DELAYS_MS.length && !this.stopped; attempt++) {
       if (RETRY_DELAYS_MS[attempt]) await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
       if (this.stopped) break;
-      this.send({ type: 'reconnecting', attempt: attempt + 1, reason: why });
+      if (kind === 'drop') this.send({ type: 'reconnecting', attempt: attempt + 1, reason: why });
       try {
         const next = await this.openSession();
         if (this.stopped) {
@@ -205,7 +206,8 @@ class OutgoingTranslator {
         for (const data of this.pending.splice(0)) this.sendAudio(data);
         const ms = Date.now() - t0;
         console.info(`[MeetTranslate] reconnected in ${ms} ms (${why})`);
-        this.send({ type: 'reconnected', ms, reason: why, resumed: !!this.resumeHandle });
+        if (kind === 'voice') this.send({ type: 'voice-changed', voice: this.voice, ms });
+        else this.send({ type: 'reconnected', ms, reason: why, resumed: !!this.resumeHandle });
         this.reconnecting = false;
         return;
       } catch (e) {
@@ -271,6 +273,20 @@ class OutgoingTranslator {
     if (heard) this.turns.onHeard(heard);
     if (said) this.turns.onSaid(said, Date.now());
     if (heard || said) this.send({ type: 'caption', heard, said });
+  }
+
+  /**
+   * Switch voice mid-call. The voice is fixed per Live session, so open a new
+   * session with the new voice and hand over to it (the old one keeps
+   * translating until the new one is ready). A resumption handle belongs to
+   * the old configuration, so start fresh. Best done between sentences: a
+   * sentence in flight on the old session is cut off at the handover.
+   */
+  setVoice(voice: string) {
+    if (voice === this.voice || this.stopped) return;
+    this.voice = voice;
+    this.resumeHandle = undefined;
+    void this.reconnect(`switching voice to ${voice || 'your own'}`, 'voice');
   }
 
   onPlayed(turnId: number, start: number, end: number) {
