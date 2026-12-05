@@ -1,0 +1,10 @@
+node_modules/
+.output/
+.wxt/
+dist/
+*.local
+.env
+.env.*
+!.env.example
+*.wav
+.DS_Store
