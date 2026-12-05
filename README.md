@@ -28,7 +28,7 @@ Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-transl
 
 **Change the defaults** in `extension/src/lib/config.ts`:
 - `DEFAULT_TARGET_LANGUAGE`: also editable in the popup as a BCP-47 code.
-- `DEFAULT_VOICE`: empty means the model imitates your voice ("instant voice replication"). Otherwise use a preset voice id from `GET /v1beta/voices?type=prebuilt` (2,150 voices, including Indian English, Hindi and Marathi ones). The popup offers a few presets.
+- `DEFAULT_VOICE`: `achird` (male preset, chosen by ear). Empty means the model imitates your voice ("instant voice replication"). Otherwise use a preset voice id from `GET /v1beta/voices?type=prebuilt` (2,150 voices, including Indian English, Hindi and Marathi ones). The popup offers a few presets.
 - `CHUNK_MS`: the mic chunk size.
 
 ## Setup

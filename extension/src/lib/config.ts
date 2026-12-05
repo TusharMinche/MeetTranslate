@@ -13,16 +13,16 @@ export const DEFAULT_TARGET_LANGUAGE = 'en';
  * voice id from GET /v1beta/voices?type=prebuilt, e.g. 'en-in-assistant-4'.
  * One voice for the whole session.
  */
-export const DEFAULT_VOICE = '';
+export const DEFAULT_VOICE = 'achird'; // male, friendly, speaks every target language
 
 /** A few presets offered in the popup (any id from the voices API works). */
 export const VOICE_CHOICES: { id: string; label: string }[] = [
+  { id: 'achird', label: 'Achird · male · friendly (all languages)' },
   { id: '', label: 'Match my voice (replication)' },
   { id: 'en-in-assistant-4', label: 'Indian English · male · approachable' },
   { id: 'en-in-assistant-10', label: 'Indian English · male · calm' },
   { id: 'en-in-assistant-8', label: 'Indian English · female · crisp' },
   { id: 'en-in-assistant-3', label: 'Indian English · female · warm' },
-  { id: 'achird', label: 'Achird · male · friendly (multilingual)' },
   { id: 'kore', label: 'Kore · female · firm (multilingual)' },
 ];
 
