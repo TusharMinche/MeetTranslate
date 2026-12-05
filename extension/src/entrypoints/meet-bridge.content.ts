@@ -1,9 +1,12 @@
+import type { Turn } from '@/lib/turn-tracker';
 import {
+  LOG_KEY,
   PAGE_TAG,
   PORT_OUTGOING,
   type BridgeState,
   type FromOffscreen,
   type FromPage,
+  type LogEntry,
   type PopupRequest,
   type ToOffscreen,
   type ToPage,
@@ -55,13 +58,41 @@ async function start(target: string, voice: string, chunkMs?: number, instructio
   const res = await browser.runtime.sendMessage({ type: 'ensure-offscreen' });
   if (!res?.ok) return fail(`Could not start the audio engine: ${res?.error ?? 'no reply'}`);
 
-  port = browser.runtime.connect({ name: PORT_OUTGOING });
-  port.onMessage.addListener(onOffscreenMessage);
-  port.onDisconnect.addListener(() => {
+  const p = browser.runtime.connect({ name: PORT_OUTGOING });
+  port = p;
+  p.onMessage.addListener(onOffscreenMessage);
+  p.onDisconnect.addListener(() => {
+    // Compare with `p`: after Stop → Start, the old port's disconnect must not
+    // touch the new session.
+    if (port !== p) return;
     port = null;
     if (state.status !== 'idle' && state.status !== 'error') fail('Audio engine disconnected.');
   });
-  port.postMessage({ type: 'start', target, voice, chunkMs, instruction } satisfies ToOffscreen);
+  void appendLog({ kind: 'session', at: Date.now(), target, voice });
+  p.postMessage({ type: 'start', target, voice, chunkMs, instruction } satisfies ToOffscreen);
+}
+
+/** Serialised read-modify-write, so two quick turns can't overwrite each other. */
+let logWrite = Promise.resolve();
+const LOG_MAX = 5000;
+function appendLog(entry: LogEntry) {
+  logWrite = logWrite.then(async () => {
+    const got = await browser.storage.local.get(LOG_KEY);
+    const log = ((got[LOG_KEY] as LogEntry[] | undefined) ?? []).concat(entry).slice(-LOG_MAX);
+    await browser.storage.local.set({ [LOG_KEY]: log });
+  });
+  return logWrite;
+}
+
+function onTurn(turn: Turn) {
+  void appendLog({ kind: 'turn', ...turn });
+  if (turn.playStart === null || turn.playEnd === null) return; // no translation (e.g. same language)
+  state.timings.start.push(turn.playStart - turn.speechStart);
+  state.timings.tail.push(turn.playEnd - turn.speechEnd);
+  console.info(
+    `[MeetTranslate] turn ${state.timings.start.length}: start lag ${turn.playStart - turn.speechStart} ms, ` +
+      `tail ${turn.playEnd - turn.speechEnd} ms · "${turn.heard}" → "${turn.said}"`,
+  );
 }
 
 function onOffscreenMessage(msg: FromOffscreen) {
@@ -72,11 +103,10 @@ function onOffscreenMessage(msg: FromOffscreen) {
       toPage({ type: 'translating', on: true });
       break;
     case 'audio':
-      toPage({ type: 'audio', data: msg.data, sentAt: msg.sentAt });
+      toPage({ type: 'audio', data: msg.data, sentAt: msg.sentAt, turnId: msg.turnId });
       break;
-    case 'timing':
-      state.timings[msg.kind].push(msg.ms);
-      console.info(`[MeetTranslate] ${msg.kind === 'start' ? 'start lag' : 'tail'} ${msg.ms} ms (utterance ${state.timings[msg.kind].length})`);
+    case 'turn':
+      onTurn(msg.turn);
       break;
     case 'caption':
       if (msg.heard) state.lastCaption.heard = (state.lastCaption.heard + msg.heard).slice(-300);
@@ -93,9 +123,18 @@ function onOffscreenMessage(msg: FromOffscreen) {
 
 function stop() {
   toPage({ type: 'translating', on: false });
-  port?.disconnect(); // offscreen sees onDisconnect and stops mic + session
-  port = null;
   if (state.status !== 'error') state.status = 'idle';
+  const p = port;
+  port = null;
+  if (!p) return;
+  // Ask the offscreen side to stop; it sends the last open turn for the log
+  // and then disconnects. Fall back to disconnecting ourselves.
+  try {
+    p.postMessage({ type: 'stop' } satisfies ToOffscreen);
+  } catch {
+    return; // already disconnected
+  }
+  setTimeout(() => p.disconnect(), 2000);
 }
 
 function fail(message: string, code?: 'mic-permission') {
@@ -108,6 +147,7 @@ function onPageMessage(e: MessageEvent) {
   if (e.source !== window || !e.data?.[PAGE_TAG] || e.data.to !== 'bridge') return;
   const msg = e.data.msg as FromPage;
   if (msg.type === 'mic-hooked') state.micHooks = msg.count;
+  else if (msg.type === 'played') port?.postMessage({ type: 'played', turnId: msg.turnId, start: msg.start, end: msg.end } satisfies ToOffscreen);
   else if (msg.type === 'playback') {
     const { type: _, ...stats } = msg;
     state.playback = stats;

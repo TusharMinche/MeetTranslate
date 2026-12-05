@@ -125,7 +125,7 @@ function setTranslating(on: boolean) {
 }
 
 /** Queue a translated chunk right after the previous one (gapless). */
-function play(b64: string, sentAt: number) {
+function play(b64: string, sentAt: number, turnId: number | null) {
   const ac = graph();
   deliveries.push(Date.now() - sentAt);
   if (deliveries.length > 200) deliveries.shift();
@@ -153,7 +153,35 @@ function play(b64: string, sentAt: number) {
   const at = Math.max(nextPlayTime, now + lead);
   src.start(at);
   nextPlayTime = at + buffer.duration;
+  if (turnId !== null) reportPlayed(turnId, samples, at, ac.currentTime);
   reportPlayback();
+}
+
+/**
+ * For the conversation log: the wall-clock time the audible part of this chunk
+ * goes into Meet's mic stream, tagged with the turn it belongs to. `at` is in
+ * AudioContext time, so convert via the current offset between the two
+ * clocks. Silent chunks (turnId null) aren't reported.
+ */
+const AUDIBLE = 0.01;
+function reportPlayed(turnId: number, samples: Float32Array, at: number, ctxNow: number) {
+  let first = -1;
+  let last = -1;
+  for (let i = 0; i < samples.length; i++) {
+    if (Math.abs(samples[i]!) > AUDIBLE) {
+      if (first < 0) first = i;
+      last = i;
+    }
+  }
+  if (first < 0) return;
+  const chunkWall = Date.now() + (at - ctxNow) * 1000;
+  const msPerSample = 1000 / OUTPUT_SAMPLE_RATE;
+  toBridge({
+    type: 'played',
+    turnId,
+    start: Math.round(chunkWall + first * msPerSample),
+    end: Math.round(chunkWall + (last + 1) * msPerSample),
+  });
 }
 
 function reportPlayback() {
@@ -173,7 +201,7 @@ function onBridgeMessage(e: MessageEvent) {
   if (e.source !== window || !e.data?.[PAGE_TAG] || e.data.to !== 'page') return;
   const msg = e.data.msg as ToPage;
   if (msg.type === 'translating') setTranslating(msg.on);
-  else if (msg.type === 'audio') play(msg.data, msg.sentAt);
+  else if (msg.type === 'audio') play(msg.data, msg.sentAt, msg.turnId);
 }
 
 function toBridge(msg: FromPage) {

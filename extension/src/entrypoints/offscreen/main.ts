@@ -1,6 +1,6 @@
 import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai';
 import { CHUNK_MS, INPUT_SAMPLE_RATE, MODEL } from '@/lib/config';
-import { LagMeter, type LagEvent } from '@/lib/lag-meter';
+import { TurnTracker, type Turn } from '@/lib/turn-tracker';
 import { int16ToBase64, rms, rmsBase64 } from '@/lib/pcm';
 import { PORT_OUTGOING, type FromOffscreen, type ToOffscreen } from '@/lib/protocol';
 
@@ -32,7 +32,6 @@ const debug = {
 };
 (globalThis as unknown as { __mtDebug: typeof debug }).__mtDebug = debug;
 const DEBUG_MAX_CHUNKS = 3000; // a few minutes of audio
-const OUTPUT_SPEECH_LEVEL = 0.01;
 
 browser.runtime.onConnect.addListener((port) => {
   if (port.name !== PORT_OUTGOING) return;
@@ -45,7 +44,11 @@ browser.runtime.onConnect.addListener((port) => {
     }
   };
   port.onMessage.addListener((msg: ToOffscreen) => {
-    if (msg.type !== 'start') return;
+    if (msg.type === 'played') return translator?.onPlayed(msg.turnId, msg.start, msg.end);
+    if (msg.type === 'stop') {
+      translator?.stop(); // sends the last open turn
+      return port.disconnect();
+    }
     translator?.stop();
     translator = new OutgoingTranslator(msg.target, msg.voice, msg.chunkMs ?? CHUNK_MS, msg.instruction ?? '', send);
     translator.start().catch((e) => {
@@ -62,7 +65,7 @@ class OutgoingTranslator {
   private node: AudioWorkletNode | null = null;
   private session: Session | null = null;
   private stopped = false;
-  private lag: LagMeter;
+  private turns: TurnTracker;
 
   constructor(
     private target: string,
@@ -71,7 +74,7 @@ class OutgoingTranslator {
     private instruction: string,
     private send: (m: FromOffscreen) => void,
   ) {
-    this.lag = new LagMeter(chunkMs);
+    this.turns = new TurnTracker(chunkMs);
     debug.reset();
   }
 
@@ -138,7 +141,7 @@ class OutgoingTranslator {
 
   private onMicChunk(buf: ArrayBuffer) {
     if (this.stopped || !this.session) return;
-    this.report(this.lag.onMic(rms(new Int16Array(buf)), performance.now()));
+    this.report(this.turns.onMic(rms(new Int16Array(buf)), Date.now()));
     this.session.sendRealtimeInput({
       audio: { data: int16ToBase64(buf), mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}` },
     });
@@ -152,30 +155,39 @@ class OutgoingTranslator {
       if (!data) continue;
       const now = performance.now();
       const level = rmsBase64(data);
-      // The model may stream silent audio between phrases; only audible
-      // chunks count as "translation is speaking" for the timings.
-      if (level >= OUTPUT_SPEECH_LEVEL) this.report(this.lag.onTranslatedAudio(now));
+      // The model streams silent audio between phrases; the tracker only
+      // counts audible chunks as "translation is speaking".
+      const turnId = this.turns.onOutput(level, Date.now());
       if (debug.arrivals.length < DEBUG_MAX_CHUNKS) {
         // base64 length * 3/4 = bytes; 2 bytes per sample at 24 kHz.
         debug.arrivals.push({ t: Math.round(now), ms: (data.length * 0.75) / 2 / 24, level: +level.toFixed(4) });
         debug.pcm.push(data);
       }
-      this.send({ type: 'audio', data, sentAt: Date.now() });
+      this.send({ type: 'audio', data, sentAt: Date.now(), turnId });
     }
     const heard = c.inputTranscription?.text;
     const said = c.outputTranscription?.text;
+    if (heard) this.turns.onHeard(heard);
+    if (said) this.turns.onSaid(said, Date.now());
     if (heard || said) this.send({ type: 'caption', heard, said });
   }
 
-  private report(e: LagEvent | null) {
-    if (!e) return;
-    console.info(`[MeetTranslate] ${e.kind} ${e.ms} ms`);
-    this.send({ type: 'timing', kind: e.kind, ms: e.ms });
+  onPlayed(turnId: number, start: number, end: number) {
+    this.turns.onPlayed(turnId, start, end);
+  }
+
+  private report(turns: Turn[]) {
+    for (const turn of turns) {
+      const lag = turn.playStart && turn.playStart - turn.speechStart;
+      console.info(`[MeetTranslate] turn: "${turn.heard}" → "${turn.said}" (start lag ${lag ?? '-'} ms)`);
+      this.send({ type: 'turn', turn });
+    }
   }
 
   stop() {
     if (this.stopped) return;
     this.stopped = true;
+    this.report(this.turns.closeAll());
     this.node?.port.close();
     this.node?.disconnect();
     this.stream?.getTracks().forEach((t) => t.stop());

@@ -7,6 +7,8 @@
  *   bridge ◄──window.postMessage──► page script (MAIN world, owns Meet's mic)
  */
 
+import type { Turn } from './turn-tracker';
+
 export const PORT_OUTGOING = 'outgoing';
 /** Tag on window.postMessage traffic so we ignore Meet's own messages. */
 export const PAGE_TAG = '__meetTranslate';
@@ -23,7 +25,7 @@ export interface BridgeState {
   /** How many Meet mic streams the page script has replaced so far. */
   micHooks: number;
   voice: string;
-  /** Per utterance, ms: speech start → first translation; speech end → last translation. */
+  /** Per turn, ms: speech start → translation starts playing; speech end → translation stops playing. */
   timings: { start: number[]; tail: number[] };
   playback: PlaybackStats | null;
   error: string | null;
@@ -45,12 +47,24 @@ export interface PlaybackStats {
 // bridge → background
 export type BackgroundRequest = { type: 'ensure-offscreen' };
 
+/** Conversation log, kept in chrome.storage.local under LOG_KEY. */
+export const LOG_KEY = 'conversationLog';
+export type LogEntry =
+  | { kind: 'session'; at: number; target: string; voice: string }
+  | ({ kind: 'turn' } & Turn);
+
 // bridge ⇄ offscreen over the port
-export type ToOffscreen = { type: 'start'; target: string; voice: string; chunkMs?: number; instruction?: string };
+export type ToOffscreen =
+  | { type: 'start'; target: string; voice: string; chunkMs?: number; instruction?: string }
+  /** Audible translation played into Meet from `start` to `end` (wall ms). */
+  | { type: 'played'; turnId: number; start: number; end: number }
+  /** Finish the open turn, send it, then disconnect. */
+  | { type: 'stop' };
 export type FromOffscreen =
   | { type: 'ready' }
-  | { type: 'audio'; data: string; sentAt: number } // base64 PCM16 @ 24 kHz; Date.now()
-  | { type: 'timing'; kind: 'start' | 'tail'; ms: number }
+  /** base64 PCM16 @ 24 kHz; sentAt = Date.now(); turnId = owning turn, null if silent. */
+  | { type: 'audio'; data: string; sentAt: number; turnId: number | null }
+  | { type: 'turn'; turn: Turn }
   | { type: 'caption'; heard?: string; said?: string }
   | { type: 'error'; message: string; code?: 'mic-permission' }
   | { type: 'closed'; reason: string };
@@ -58,5 +72,8 @@ export type FromOffscreen =
 // bridge ⇄ page script
 export type ToPage =
   | { type: 'translating'; on: boolean }
-  | { type: 'audio'; data: string; sentAt: number };
-export type FromPage = { type: 'mic-hooked'; count: number } | ({ type: 'playback' } & PlaybackStats);
+  | { type: 'audio'; data: string; sentAt: number; turnId: number | null };
+export type FromPage =
+  | { type: 'mic-hooked'; count: number }
+  | ({ type: 'playback' } & PlaybackStats)
+  | { type: 'played'; turnId: number; start: number; end: number };

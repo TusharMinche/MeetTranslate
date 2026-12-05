@@ -1,5 +1,6 @@
 import { DEFAULT_TARGET_LANGUAGE, DEFAULT_VOICE, VOICE_CHOICES } from '@/lib/config';
-import type { BridgeState, PopupRequest } from '@/lib/protocol';
+import { formatLog } from '@/lib/log-format';
+import { LOG_KEY, type BridgeState, type LogEntry, type PopupRequest } from '@/lib/protocol';
 
 /**
  * Bare-bones control panel for step 1. It talks straight to the bridge
@@ -69,6 +70,30 @@ $('perm').addEventListener('click', () => {
   void browser.tabs.create({ url: browser.runtime.getURL('/mic-permission.html') });
 });
 
+// Conversation log: stored by the Meet tab in chrome.storage.local, so it is
+// still here after the tab closes.
+async function readLog(): Promise<LogEntry[]> {
+  return ((await browser.storage.local.get(LOG_KEY))[LOG_KEY] as LogEntry[] | undefined) ?? [];
+}
+async function renderLogCount() {
+  $('log-count').textContent = String((await readLog()).filter((e) => e.kind === 'turn').length);
+}
+$('log-download').addEventListener('click', async () => {
+  const text = formatLog(await readLog());
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+  const d = new Date();
+  const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}-${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+  a.download = `meettranslate-log-${stamp}.txt`;
+  a.click();
+});
+$('log-clear').addEventListener('click', async () => {
+  if (!confirm('Delete the whole conversation log?')) return;
+  await browser.storage.local.remove(LOG_KEY);
+  await renderLogCount();
+});
+void renderLogCount();
+
 const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
 tabId = tab?.id;
 state = await ask({ type: 'status' });
@@ -77,4 +102,5 @@ render();
 setInterval(async () => {
   state = await ask({ type: 'status' });
   render();
+  await renderLogCount();
 }, 500);

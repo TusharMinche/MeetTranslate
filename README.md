@@ -57,6 +57,21 @@ You need **headphones**. Without them the mic hears the call audio, and there's 
    - the Meet tab's DevTools console, filtered by `MeetTranslate`: `start lag 2540 ms (utterance 1)`;
    - the offscreen console: `chrome://extensions` → MeetTranslate → *Inspect views: offscreen.html*.
 7. **Stop** in the popup puts your real mic back in Meet.
+8. **Download the conversation log** with the popup's *Download log (.txt)* button. It works on any tab, even after the Meet tab is closed. *Clear* empties it. For every sentence (a "turn") it shows:
+   - when you started and stopped speaking, and what you said;
+   - when the translation started and stopped going into Meet, and the English text;
+   - the delay: how long after you *started* the translation began, and how long after you *stopped* it finished;
+   - a median, fastest and slowest summary at the end.
+
+   The log is stored in `chrome.storage.local` and never leaves your computer.
+
+### How sentences are paired with translations
+Your speech is split into turns at pauses of at least 1.2 s. The translation runs seconds behind, so you often start the next sentence while the previous one is still being translated. Translated audio is therefore matched to turns in order, like an interpreter's queue (`extension/src/lib/turn-tracker.ts`):
+- each new burst of translated audio goes to the oldest turn still waiting for one;
+- each audio chunk carries its turn number to the Meet tab, which reports when it actually played;
+- the English text arrives slightly *before* its audio, so text received during a pause goes to the next turn that gets audio.
+
+The model often pauses for about 1 s in the middle of a Marathi or Hindi sentence. The verb comes last, so it says "Can you…", waits for the verb, then finishes. Only a pause over 1.5 s counts as a new burst.
 
 After code changes: `pnpm build`, click the reload icon on the extension card in `chrome://extensions`, then reload the Meet tab.
 

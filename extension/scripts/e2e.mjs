@@ -42,14 +42,23 @@ const speech = process.env.SPEECH === 'short'
   : "Hello everyone, thank you for joining the call. Before Friday's release, I want to show you the new payment flow. It is much faster than the old one.";
 execFileSync('say', ['-v', 'Samantha', '--file-format=WAVE', '--data-format=LEI16@48000', '-o', raw,
   `[[slnc 1000]] ${speech} [[slnc 6000]]`]);
-const wavB64 = readFileSync(raw).toString('base64');
+// SPEECH_WAV=path feeds any WAV instead (e.g. a model-*.wav from an earlier en → mr run,
+// to test Marathi speech).
+const wavB64 = readFileSync(process.env.SPEECH_WAV ?? raw).toString('base64');
 
 const browser = await puppeteer.launch({
   executablePath: chromePath,
   headless: false,
   pipe: true,
   enableExtensions: [extPath],
-  args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'],
+  args: [
+    '--use-fake-ui-for-media-stream',
+    '--use-fake-device-for-media-stream',
+    '--autoplay-policy=no-user-gesture-required',
+    // Render audio on a timer instead of the speakers: the test never needs to be heard, and
+    // a busy or stuck macOS output device otherwise freezes every AudioContext.
+    '--disable-audio-output',
+  ],
 });
 try {
   const sw = await browser.waitForTarget((t) => t.type() === 'service_worker' && t.url().startsWith('chrome-extension://'));
@@ -165,7 +174,14 @@ try {
     error: s.error,
   }, null, 1));
   await send({ type: 'stop' });
+  await sleep(1500); // the last turn is flushed to the log on stop
+  const { formatLog } = await import('../src/lib/log-format.ts');
+  const entries = (await ctrl.evaluate(() => chrome.storage.local.get('conversationLog'))).conversationLog ?? [];
+  writeFileSync(`${root}.output/e2e/log-${tag}.txt`, formatLog(entries));
+  console.log(`log: ${entries.length} entries → .output/e2e/log-${tag}.txt`);
   writeFileSync(`${root}.output/e2e/result-${tag}.json`, JSON.stringify({ state: s, arrivals }, null, 1));
 } finally {
-  await browser.close();
+  // close() can hang on a wedged audio device; don't let it block the run.
+  await Promise.race([browser.close(), sleep(5000)]);
+  browser.process()?.kill('SIGKILL');
 }

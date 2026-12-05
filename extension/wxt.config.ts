@@ -9,6 +9,7 @@ export default defineConfig({
     description: 'Live two-way speech translation for Google Meet.',
     // offscreen: a hidden extension page that can use audio APIs, which the
     // MV3 service worker cannot.
-    permissions: ['offscreen'],
+    // storage: the conversation log (chrome.storage.local, stays on this computer).
+    permissions: ['offscreen', 'storage'],
   },
 });
