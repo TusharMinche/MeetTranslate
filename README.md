@@ -124,6 +124,17 @@ What this shows:
 - **Shorter sentences give a shorter tail.** Most of the "after you stop" wait is the model finishing the translation of a long sentence.
 - **Runs vary by about ±1 s.** It's a preview model on the free tier.
 
+**Free vs paid voices** (same 2.5 s English sentence, 4–5 turns each, Dec 2026):
+
+| Voice | They hear | Translation starts after | 
+|---|---|---|
+| Gemini `achird` (free) | Hindi | 2.5 s (2.0–4.4) |
+| ElevenLabs Flash v2.5, Adam | Hindi | 3.5 s (3.3–4.6) |
+| Sarvam Bulbul v3, Shubh | Hindi | 3.4 s (2.1–4.4) |
+| Sarvam Bulbul v3, Shubh | Marathi | 3.2 s (2.0–4.5) |
+
+The paid voices add about 0.7–1 s, the trip from Gemini's text to the voice service and back. Paid-voice audio is paired with sentences by timing, so an occasional "finished after" figure in the log covers two sentences and reads too long (8–11 s).
+
 ## Known limits of step 1
 
 - **Mic choice:** the offscreen document uses the system default mic, not the one picked in Meet's settings.
