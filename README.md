@@ -24,11 +24,12 @@ Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-transl
 | Offscreen document | `extension/src/entrypoints/offscreen/main.ts` | MV3 service workers have no Web Audio or `getUserMedia` and get stopped when idle. The offscreen page captures the mic, runs the Gemini session and measures lag. |
 | Background | `extension/src/entrypoints/background.ts` | Only creates the offscreen document (only one is allowed per extension). |
 | Mic permission page | `extension/src/entrypoints/mic-permission/` | Offscreen pages can't show a permission prompt, so you grant mic access once on a visible page of the same origin. |
-| Popup | `extension/src/entrypoints/popup/` | Start/Stop, target language, lag, last captions. |
+| Popup | `extension/src/entrypoints/popup/` | Start/Stop, target language, voice engine and voice, live captions, delay, log download. |
+| Paid voices | `extension/src/lib/tts.ts` | Optional: reads Gemini's translated text aloud with ElevenLabs or Sarvam instead of Gemini's own voice. |
 
 **Change the defaults** in `extension/src/lib/config.ts`:
 - `DEFAULT_TARGET_LANGUAGE`: also editable in the popup as a BCP-47 code.
-- `DEFAULT_VOICE`: `achird` (male preset, chosen by ear). Empty means the model imitates your voice ("instant voice replication"). Otherwise use a preset voice id from `GET /v1beta/voices?type=prebuilt` (2,150 voices, including Indian English, Hindi and Marathi ones). The popup offers a few presets.
+- `VOICES`: the voices the popup offers per engine. The first is the default (Gemini: `achird`, male, chosen by ear). Any Gemini id from `GET /v1beta/voices?type=prebuilt` works (2,150 voices, including Indian English, Hindi and Marathi ones).
 - `CHUNK_MS`: the mic chunk size.
 
 ## Setup
@@ -37,10 +38,11 @@ Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-transl
 cd extension
 pnpm install
 cp .env.example .env.local   # then put your Gemini key in WXT_GEMINI_API_KEY
+                             # optional: WXT_ELEVENLABS_API_KEY, WXT_SARVAM_API_KEY
 pnpm build                   # output: extension/.output/chrome-mv3
 ```
 
-The key is inlined into the **local** build only (the offscreen bundle). Never share `.output/` or a zip of it. Step 3 replaces this with ephemeral tokens from `backend/`.
+The keys are inlined into the **local** build only (the offscreen bundle). Never share `.output/` or a zip of it. Step 3 replaces this with ephemeral tokens from `backend/`.
 
 ## Test in a real Meet
 
@@ -52,11 +54,12 @@ You need **headphones**. Without them the mic hears the call audio, and there's 
    - **Second device (best):** join the same meeting from your phone or another laptop. That's the other person.
    - **Same laptop:** open a second Chrome profile *without* the extension (profile menu → Add), join the same meeting there and **mute its mic**. You'll hear "the other person's side" in your headphones from that profile's tab.
 4. **Reload the Meet tab in your main profile** if it was open before you loaded the extension. The page script must run before Meet's code. Join the call. The popup should say *"Meet's mic is routed through the extension"*.
-5. **Pick the voice.** The **My own voice** switch decides what the other person hears:
-   - **Off:** a steady professional preset, picked below it (default Achird, male).
-   - **On:** the model copies your voice and tone as you speak. In tests its delay was about 1 s longer and less steady.
+5. **Pick the voice.** Choose who speaks the translation:
+   - **Gemini** (free): the translate model's own voice. One connection, lowest delay. Default Achird, male.
+   - **ElevenLabs** (paid, needs `WXT_ELEVENLABS_API_KEY`): Gemini's translated text read by ElevenLabs Flash v2.5. English and Hindi, **no Marathi**. Free plan: about 20,000 characters a month; then about $0.04 per 1,000 characters.
+   - **Sarvam** (paid, needs `WXT_SARVAM_API_KEY`): read by Sarvam Bulbul v3. 11 Indian languages including Marathi, plus Indian English. ₹100 free credit on signup; then ₹3 per 1,000 characters.
 
-   You can flip the switch, or change the preset, **during a call**. The voice is fixed for each Gemini connection, so the extension opens a new connection with the new voice and hands over to it, which took 0.6 s in testing. Flip it between sentences: a sentence being spoken at that moment gets cut off.
+   The paid engines add one network hop (text → voice service → audio), so expect a little more delay; the log shows exactly how much. The engine is fixed while translating; the voice can change **during a call** (Gemini reconnects with the new voice in about 0.6 s, so a sentence being spoken at that moment is cut off; the paid engines switch at the next sentence).
 6. **Pick the target and start.** Speak Marathi or Hindi with target `en`, or speak English with target `hi` / `mr`. Press **Start translating**, talk, and **pause ≥ 1.2 s between sentences** (each pause starts a new lag measurement).
 7. **Read the lag.** The popup shows the median **start lag** (you start talking → translation starts) and the **tail** (you stop → translation finishes), plus playback stats (buffer size, stutters). Logs:
    - the Meet tab's DevTools console, filtered by `MeetTranslate`: `start lag 2540 ms (utterance 1)`;
@@ -88,7 +91,7 @@ The other person hears both a little later: the playback buffer (60–300 ms, ad
 
 ## Automated end-to-end check (no second person)
 
-`pnpm e2e [target] [voice|-] [chunkMs]` (macOS; `RUN_S=100`, `INSTRUCTION="…"` optional) launches Chrome for Testing with the built extension, opens a Meet link and feeds a `say` recording into the offscreen mic. It then checks that the stream Meet receives carries translated audio, and prints:
+`pnpm e2e [target] [voice|-] [chunkMs]` (macOS; `RUN_S=100`, `INSTRUCTION="…"`, `ENGINE=elevenlabs|sarvam` optional) launches Chrome for Testing with the built extension, opens a Meet link and feeds a `say` recording into the offscreen mic. It then checks that the stream Meet receives carries translated audio, and prints:
 - start lag and tail per utterance;
 - playback stutters;
 - the model's output pacing;

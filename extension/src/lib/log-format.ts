@@ -26,7 +26,7 @@ export function formatLog(entries: LogEntry[], now = Date.now()): string {
     }
     if (e.kind === 'session') {
       n = 0;
-      out.push(`══ Session started ${clock(e.at, false)} · they hear: ${e.target} · voice: ${e.voice || 'your own (replication)'} ══`, '');
+      out.push(`══ Session started ${clock(e.at, false)} · they hear: ${e.target} · voice: ${e.engine && e.engine !== 'gemini' ? `${e.engine} ` : ''}${e.voice} ══`, '');
       continue;
     }
     n++;

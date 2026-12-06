@@ -7,6 +7,7 @@
  *   bridge ◄──window.postMessage──► page script (MAIN world, owns Meet's mic)
  */
 
+import type { VoiceEngine } from './config';
 import type { Turn } from './turn-tracker';
 
 export const PORT_OUTGOING = 'outgoing';
@@ -16,9 +17,9 @@ export const PAGE_TAG = '__meetTranslate';
 // popup → bridge
 export type PopupRequest =
   | { type: 'status' }
-  | { type: 'start'; target: string; voice: string; chunkMs?: number; instruction?: string }
+  | { type: 'start'; target: string; engine: VoiceEngine; voice: string; chunkMs?: number; instruction?: string }
   | { type: 'stop' }
-  /** Change the voice mid-call ('' = my own voice). */
+  /** Change the voice mid-call (same engine). */
   | { type: 'set-voice'; voice: string };
 
 export interface BridgeState {
@@ -28,11 +29,14 @@ export interface BridgeState {
   target: string | null;
   /** How many Meet mic streams the page script has replaced so far. */
   micHooks: number;
+  engine: VoiceEngine;
   voice: string;
   /** Per turn, ms: speech start → translation starts playing; speech end → translation stops playing. */
   timings: { start: number[]; tail: number[] };
   playback: PlaybackStats | null;
   error: string | null;
+  /** Non-fatal problem, e.g. the paid voice service failed once. */
+  notice: string | null;
   errorCode: 'mic-permission' | null;
   lastCaption: { heard: string; said: string };
 }
@@ -54,13 +58,13 @@ export type BackgroundRequest = { type: 'ensure-offscreen' };
 /** Conversation log, kept in chrome.storage.local under LOG_KEY. */
 export const LOG_KEY = 'conversationLog';
 export type LogEntry =
-  | { kind: 'session'; at: number; target: string; voice: string }
+  | { kind: 'session'; at: number; target: string; engine?: VoiceEngine; voice: string }
   | ({ kind: 'turn' } & Turn)
   | { kind: 'event'; at: number; text: string };
 
 // bridge ⇄ offscreen over the port
 export type ToOffscreen =
-  | { type: 'start'; target: string; voice: string; chunkMs?: number; instruction?: string }
+  | { type: 'start'; target: string; engine: VoiceEngine; voice: string; chunkMs?: number; instruction?: string }
   /** Audible translation played into Meet from `start` to `end` (wall ms). */
   | { type: 'played'; turnId: number; start: number; end: number }
   /** Finish the open turn, send it, then disconnect. */
@@ -75,6 +79,8 @@ export type FromOffscreen =
   | { type: 'reconnecting'; attempt: number; reason: string }
   | { type: 'reconnected'; ms: number; reason: string; resumed: boolean }
   | { type: 'voice-changed'; voice: string; ms: number }
+  /** Something went wrong but translation goes on. */
+  | { type: 'notice'; text: string }
   | { type: 'error'; message: string; code?: 'mic-permission' }
   | { type: 'closed'; reason: string };
 

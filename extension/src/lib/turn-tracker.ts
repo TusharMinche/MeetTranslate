@@ -181,6 +181,8 @@ function finish(t: OpenTurn): Turn {
 }
 
 /** Drops internal markers the model sometimes puts in transcripts, e.g. "[catch-up>" after a resumed session. */
-function clean(text: string): string {
-  return text.replace(/\[[\w-]+>/g, ' ').replace(/\s+/g, ' ').trim();
+export function cleanTranscript(text: string, tidy = true): string {
+  const t = text.replace(/\[[\w-]+>/g, ' ');
+  return tidy ? t.replace(/\s+/g, ' ').trim() : t;
 }
+const clean = (text: string) => cleanTranscript(text);

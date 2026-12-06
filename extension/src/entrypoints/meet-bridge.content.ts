@@ -1,3 +1,4 @@
+import type { VoiceEngine } from '@/lib/config';
 import type { Turn } from '@/lib/turn-tracker';
 import {
   LOG_KEY,
@@ -34,7 +35,7 @@ export default defineContentScript({
         port?.postMessage({ type: 'set-voice', voice: msg.voice } satisfies ToOffscreen);
         sendResponse(state);
       } else if (msg.type === 'start') {
-        start(msg.target, msg.voice, msg.chunkMs, msg.instruction).then(() => sendResponse(state));
+        start(msg.target, msg.engine ?? 'gemini', msg.voice, msg.chunkMs, msg.instruction).then(() => sendResponse(state));
         return true;
       }
     });
@@ -46,18 +47,20 @@ const state: BridgeState = {
   target: null,
   micHooks: 0,
   reconnects: 0,
+  engine: 'gemini',
   voice: '',
   timings: { start: [], tail: [] },
   playback: null,
   error: null,
+  notice: null,
   errorCode: null,
   lastCaption: { heard: '', said: '' },
 };
 let port: Browser.runtime.Port | null = null;
 
-async function start(target: string, voice: string, chunkMs?: number, instruction?: string) {
+async function start(target: string, engine: VoiceEngine, voice: string, chunkMs?: number, instruction?: string) {
   stop();
-  Object.assign(state, { status: 'starting', target, voice, error: null, errorCode: null, playback: null, reconnects: 0 });
+  Object.assign(state, { status: 'starting', target, engine, voice, error: null, notice: null, errorCode: null, playback: null, reconnects: 0 });
   state.timings = { start: [], tail: [] };
   state.lastCaption = { heard: '', said: '' };
   const res = await browser.runtime.sendMessage({ type: 'ensure-offscreen' });
@@ -73,8 +76,8 @@ async function start(target: string, voice: string, chunkMs?: number, instructio
     port = null;
     if (state.status !== 'idle' && state.status !== 'error') fail('Audio engine disconnected.');
   });
-  void appendLog({ kind: 'session', at: Date.now(), target, voice });
-  p.postMessage({ type: 'start', target, voice, chunkMs, instruction } satisfies ToOffscreen);
+  void appendLog({ kind: 'session', at: Date.now(), target, engine, voice });
+  p.postMessage({ type: 'start', target, engine, voice, chunkMs, instruction } satisfies ToOffscreen);
 }
 
 /** Serialised read-modify-write, so two quick turns can't overwrite each other. */
@@ -119,7 +122,7 @@ function onOffscreenMessage(msg: FromOffscreen) {
       void appendLog({
         kind: 'event',
         at: Date.now(),
-        text: `Voice switched to ${msg.voice ? `preset "${msg.voice}"` : 'your own voice'} (took ${(msg.ms / 1000).toFixed(1)} s).`,
+        text: `Voice switched to "${msg.voice}" (took ${(msg.ms / 1000).toFixed(1)} s).`,
       });
       break;
     case 'ready':
@@ -136,6 +139,10 @@ function onOffscreenMessage(msg: FromOffscreen) {
     case 'caption':
       if (msg.heard) state.lastCaption.heard = (state.lastCaption.heard + msg.heard).slice(-300);
       if (msg.said) state.lastCaption.said = (state.lastCaption.said + msg.said).slice(-300);
+      break;
+    case 'notice':
+      state.notice = msg.text;
+      void appendLog({ kind: 'event', at: Date.now(), text: msg.text });
       break;
     case 'error':
       void appendLog({ kind: 'event', at: Date.now(), text: `Stopped: ${msg.message}` });

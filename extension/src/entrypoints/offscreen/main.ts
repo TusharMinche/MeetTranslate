@@ -1,6 +1,7 @@
 import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai';
-import { CHUNK_MS, INPUT_SAMPLE_RATE, MODEL } from '@/lib/config';
-import { TurnTracker, type Turn } from '@/lib/turn-tracker';
+import { CHUNK_MS, INPUT_SAMPLE_RATE, MODEL, defaultVoice, type VoiceEngine } from '@/lib/config';
+import { checkTts, createTts, type TtsEngine } from '@/lib/tts';
+import { TurnTracker, cleanTranscript, type Turn } from '@/lib/turn-tracker';
 import { int16ToBase64, rms, rmsBase64 } from '@/lib/pcm';
 import { PORT_OUTGOING, type FromOffscreen, type ToOffscreen } from '@/lib/protocol';
 
@@ -11,6 +12,10 @@ import { PORT_OUTGOING, type FromOffscreen, type ToOffscreen } from '@/lib/proto
  *
  * Outgoing pipeline:  real mic ─► AudioWorklet (16 kHz PCM, 100 ms chunks)
  *                     ─► Gemini Live translate ─► 24 kHz PCM ─► port ─► Meet tab
+ *
+ * With a paid voice engine (ElevenLabs / Sarvam) Gemini's audio is dropped and
+ * its translated text goes to that service instead:
+ *                     Gemini text ─► TTS WebSocket ─► 24 kHz PCM ─► port ─► Meet tab
  *
  * DEV ONLY: the API key is inlined from extension/.env.local at build time.
  * Step 3 replaces it with short-lived ephemeral tokens from our backend.
@@ -52,7 +57,7 @@ browser.runtime.onConnect.addListener((port) => {
       return port.disconnect();
     }
     translator?.stop();
-    translator = new OutgoingTranslator(msg.target, msg.voice, msg.chunkMs ?? CHUNK_MS, msg.instruction ?? '', send);
+    translator = new OutgoingTranslator(msg.target, msg.engine ?? 'gemini', msg.voice, msg.chunkMs ?? CHUNK_MS, msg.instruction ?? '', send);
     translator.start().catch((e) => {
       translator?.stop();
       send(describeError(e));
@@ -70,6 +75,8 @@ browser.runtime.onConnect.addListener((port) => {
 const RETRY_DELAYS_MS = [0, 500, 1000, 2000, 4000, 8000];
 /** Mic audio kept while disconnected and sent once reconnected (100 ms chunks). */
 const BUFFER_MAX_MS = 3000;
+/** Paid voices: say the queued text if no new text arrives for this long. */
+const TTS_PAUSE_FLUSH_MS = 400;
 
 class OutgoingTranslator {
   private stream: MediaStream | null = null;
@@ -87,9 +94,17 @@ class OutgoingTranslator {
   private stopped = false;
   private turns: TurnTracker;
   private ai: GoogleGenAI | null = null;
+  /** Paid voice engine reading Gemini's text aloud; null = Gemini's own voice. */
+  private tts: TtsEngine | null = null;
+  /** Turn that owns the latest audible Gemini audio; TTS audio is tagged with it. */
+  private ttsTurnId: number | null = null;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Odd trailing byte of a TTS chunk (a 16-bit sample split across messages). */
+  private ttsCarry: Uint8Array | null = null;
 
   constructor(
     private target: string,
+    private engine: VoiceEngine,
     private voice: string,
     private chunkMs: number,
     private instruction: string,
@@ -103,6 +118,14 @@ class OutgoingTranslator {
 
   async start() {
     if (!apiKey) throw new Error('No API key: set WXT_GEMINI_API_KEY in extension/.env.local and rebuild.');
+    const ttsProblem = checkTts(this.engine, this.target);
+    if (ttsProblem) throw new Error(ttsProblem);
+    if (this.engine !== 'gemini') {
+      this.tts = createTts(this.engine, this.target, this.voice, {
+        onAudio: (data) => this.onTtsAudio(data),
+        onNotice: (text) => this.send({ type: 'notice', text }),
+      });
+    }
 
     // 1. Real mic. This is the extension's own mic permission (granted once on
     //    the mic-permission page), separate from Meet's.
@@ -130,7 +153,7 @@ class OutgoingTranslator {
     this.node.connect(mute).connect(this.ctx.destination);
 
     console.info(
-      `[MeetTranslate] outgoing → ${this.target}, voice ${this.voice || 'replication'}, ${this.chunkMs} ms chunks, context ${this.ctx.state}`,
+      `[MeetTranslate] outgoing → ${this.target}, ${this.engine} voice ${this.voice}, ${this.chunkMs} ms chunks, context ${this.ctx.state}`,
     );
     this.send({ type: 'ready' });
   }
@@ -148,11 +171,13 @@ class OutgoingTranslator {
         // echoTargetLanguage: false → if I already speak the target language
         // the model stays silent instead of repeating me.
         translationConfig: { targetLanguageCode: this.target, echoTargetLanguage: false },
-        // No voice → the model imitates the speaker ("instant voice
-        // replication"). A preset voice is steadier but isn't you.
-        ...(this.voice && {
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.voice } } },
-        }),
+        // Gemini always produces audio; with a paid engine it's ignored, so
+        // any preset will do there.
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: this.engine === 'gemini' ? this.voice : defaultVoice('gemini') },
+          },
+        },
         // Audio-only Live sessions end after ~15 min; a sliding context
         // window lets them run indefinitely (translation needs little context).
         contextWindowCompression: { slidingWindow: {} },
@@ -261,6 +286,12 @@ class OutgoingTranslator {
       // The model streams silent audio between phrases; the tracker only
       // counts audible chunks as "translation is speaking".
       const turnId = this.turns.onOutput(level, Date.now());
+      if (this.tts) {
+        // Gemini's audio still drives turn tracking (it streams in real time),
+        // but Meet hears the paid voice instead.
+        if (turnId !== null) this.ttsTurnId = turnId;
+        continue;
+      }
       if (debug.arrivals.length < DEBUG_MAX_CHUNKS) {
         // base64 length * 3/4 = bytes; 2 bytes per sample at 24 kHz.
         debug.arrivals.push({ t: Math.round(now), ms: (data.length * 0.75) / 2 / 24, level: +level.toFixed(4) });
@@ -272,7 +303,47 @@ class OutgoingTranslator {
     const said = c.outputTranscription?.text;
     if (heard) this.turns.onHeard(heard);
     if (said) this.turns.onSaid(said, Date.now());
+    if (said && this.tts) this.speakText(said);
     if (heard || said) this.send({ type: 'caption', heard, said });
+  }
+
+  /**
+   * Feed translated text to the paid voice as it streams in. Flush at the end
+   * of a sentence, or after a short pause in the text (the model pauses
+   * mid-sentence for Hindi/Marathi, and waiting for a full stop there would
+   * add seconds).
+   */
+  private speakText(fragment: string) {
+    const text = cleanTranscript(fragment, false);
+    if (!text.trim()) return;
+    this.tts!.speak(text);
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+    if (/[.?!।॥]["')\]]?\s*$/.test(text)) this.tts!.flush();
+    else this.flushTimer = setTimeout(() => this.tts?.flush(), TTS_PAUSE_FLUSH_MS);
+  }
+
+  private onTtsAudio(b64: string) {
+    if (this.stopped) return;
+    let bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    if (this.ttsCarry) {
+      const joined = new Uint8Array(this.ttsCarry.length + bytes.length);
+      joined.set(this.ttsCarry);
+      joined.set(bytes, this.ttsCarry.length);
+      bytes = joined;
+      this.ttsCarry = null;
+    }
+    if (bytes.length % 2) {
+      this.ttsCarry = bytes.slice(-1);
+      bytes = bytes.slice(0, -1);
+    }
+    if (!bytes.length) return;
+    const data = int16ToBase64(bytes.buffer);
+    if (debug.arrivals.length < DEBUG_MAX_CHUNKS) {
+      debug.arrivals.push({ t: Math.round(performance.now()), ms: bytes.length / 2 / 24, level: +rmsBase64(data).toFixed(4) });
+      debug.pcm.push(data);
+    }
+    this.send({ type: 'audio', data, sentAt: Date.now(), turnId: this.ttsTurnId });
   }
 
   /**
@@ -285,8 +356,14 @@ class OutgoingTranslator {
   setVoice(voice: string) {
     if (voice === this.voice || this.stopped) return;
     this.voice = voice;
+    if (this.tts) {
+      // Paid engines: the next sentence opens a connection with the new voice.
+      this.tts.setVoice(voice);
+      this.send({ type: 'voice-changed', voice, ms: 0 });
+      return;
+    }
     this.resumeHandle = undefined;
-    void this.reconnect(`switching voice to ${voice || 'your own'}`, 'voice');
+    void this.reconnect(`switching voice to ${voice}`, 'voice');
   }
 
   onPlayed(turnId: number, start: number, end: number) {
@@ -305,6 +382,8 @@ class OutgoingTranslator {
     if (this.stopped) return;
     this.report(this.turns.closeAll());
     this.stopped = true;
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.tts?.close();
     this.node?.port.close();
     this.node?.disconnect();
     this.stream?.getTracks().forEach((t) => t.stop());

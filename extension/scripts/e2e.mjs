@@ -11,7 +11,7 @@
  *     Meet receives is audible before (passthrough) and after (translation).
  *
  * Usage: pnpm build && CHROME_PATH="/path/to/Google Chrome for Testing" pnpm e2e [target] [voice|-] [chunkMs]
- *   voice "-" (default) = instant voice replication. Writes, to .output/e2e/:
+ *   voice "-" (default) = the engine's default voice; ENGINE=elevenlabs|sarvam picks a paid voice. Writes, to .output/e2e/:
  *   model-<tag>.wav (what the model returned) and meet-<tag>.webm (what Meet would send).
  * Get Chrome for Testing: npx @puppeteer/browsers install chrome@stable
  */
@@ -21,11 +21,14 @@ import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
 
 const target = process.argv[2] ?? 'hi';
-const voice = !process.argv[3] || process.argv[3] === '-' ? '' : process.argv[3];
+// ENGINE=elevenlabs|sarvam reads Gemini's text with a paid voice instead.
+const engine = process.env.ENGINE || 'gemini';
+const DEFAULT_VOICES = { gemini: 'achird', elevenlabs: 'pNInz6obpgDQGcFmaJgB', sarvam: 'shubh' };
+const voice = !process.argv[3] || process.argv[3] === '-' ? DEFAULT_VOICES[engine] : process.argv[3];
 const chunkMs = Number(process.argv[4] ?? 100);
 const RUN_S = Number(process.env.RUN_S ?? 70);
 const instruction = process.env.INSTRUCTION ?? '';
-const tag = `${target}-${voice || 'replica'}-${chunkMs}ms${instruction ? '-instr' : ''}${process.env.SPEECH === 'short' ? '-short' : ''}`;
+const tag = `${target}-${engine === 'gemini' ? '' : `${engine}-`}${voice}-${chunkMs}ms${instruction ? '-instr' : ''}${process.env.SPEECH === 'short' ? '-short' : ''}`;
 const chromePath = process.env.CHROME_PATH;
 if (!chromePath) throw new Error('Set CHROME_PATH to a Chrome for Testing binary.');
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -124,22 +127,23 @@ try {
   const loud = (xs) => xs.filter((x) => x > 0.01).length;
   const before = await page.evaluate(() => window.__levels.splice(0));
   await page.evaluate(() => window.__rec.start(1000));
-  console.log(`start (${tag}) →`, (await send({ type: 'start', target, voice, chunkMs, instruction })).status);
+  console.log(`start (${tag}) →`, (await send({ type: 'start', target, engine, voice, chunkMs, instruction })).status);
   // DROP_AT=<s> kills the Gemini connection at that point to test reconnecting.
   const dropAt = Number(process.env.DROP_AT ?? 0);
   for (let i = 1; i <= RUN_S / 10; i++) {
     await sleep(10_000);
-    // SWITCH_VOICE_AT=<s> switches to my own voice mid-call, like the popup's switch.
+    // SWITCH_VOICE_AT=<s> SWITCH_TO=<voice id> switches voice mid-call, like the popup.
     if (Number(process.env.SWITCH_VOICE_AT) === i * 10) {
-      console.log(`t+${i * 10}s: switching to my own voice`);
-      await send({ type: 'set-voice', voice: '' });
+      const to = process.env.SWITCH_TO ?? 'kore';
+      console.log(`t+${i * 10}s: switching voice to ${to}`);
+      await send({ type: 'set-voice', voice: to });
     }
     if (dropAt && i * 10 === dropAt) {
       console.log(`t+${dropAt}s: dropping the Gemini connection`);
       await off.evaluate(() => __mtDebug.dropSession());
     }
     const s = await send({ type: 'status' });
-    console.log(`t+${i * 10}s`, s.status, 'start', JSON.stringify(s.timings.start), 'tail', JSON.stringify(s.timings.tail), s.error ?? '');
+    console.log(`t+${i * 10}s`, s.status, 'start', JSON.stringify(s.timings.start), 'tail', JSON.stringify(s.timings.tail), s.error ?? '', s.notice ?? '');
   }
   const s = await send({ type: 'status' });
   const after = await page.evaluate(() => window.__levels.splice(0));
