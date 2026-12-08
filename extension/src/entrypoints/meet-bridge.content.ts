@@ -5,6 +5,7 @@ import {
   PORT_CALL,
   type BridgeState,
   type Direction,
+  type ErrorCode,
   type FromOffscreen,
   type FromPage,
   type LogEntry,
@@ -236,7 +237,7 @@ function stop() {
   setTimeout(() => p.disconnect(), 2000);
 }
 
-function fail(message: string, code?: 'mic-permission') {
+function fail(message: string, code?: ErrorCode | null) {
   stop();
   Object.assign(state, { status: 'error', error: message, errorCode: code ?? null });
   console.warn('[MeetTranslate]', message);

@@ -14,6 +14,10 @@
  * tab capture gets the same recording (chrome.tabCapture needs a click on the extension, which a
  * test can't do, so the capture itself is faked). OUTGOING=0 tests incoming only.
  *
+ * Step 3: Gemini tokens come from the backend. Run it (cd backend && pnpm dev) and build the
+ * extension with the backend's dev sign-in, since a test can't sign in to Google:
+ *   WXT_DEV_AUTH_SECRET=<backend DEV_AUTH_SECRET> pnpm build
+ *
  * Usage: pnpm build && CHROME_PATH="/path/to/Google Chrome for Testing" pnpm e2e [target] [voice|-] [chunkMs]
  *   voice "-" (default) = the engine's default voice; ENGINE=elevenlabs|sarvam picks a paid voice. Writes, to .output/e2e/:
  *   model-<tag>.wav (what the model returned) and meet-<tag>.webm (what Meet would send).
@@ -141,7 +145,7 @@ try {
   const dropAt = Number(process.env.DROP_AT ?? 0);
   for (let i = 1; i <= RUN_S / 10; i++) {
     await sleep(10_000);
-    // SWITCH_VOICE_AT=<s> SWITCH_TO=<voice id> switches voice mid-call, like the popup.
+    // SWITCH_VOICE_AT=<s> SWITCH_TO=<voice id> switches voice mid-call, like the side panel.
     if (Number(process.env.SWITCH_VOICE_AT) === i * 10) {
       const to = process.env.SWITCH_TO ?? 'kore';
       console.log(`t+${i * 10}s: switching voice to ${to}`);
@@ -212,13 +216,20 @@ try {
     },
     error: s.error,
   }, null, 1));
-  if (process.env.POPUP_SHOT) {
-    // Screenshot the popup UI (shown as if on a Meet tab).
+  if (process.env.PANEL_SHOT) {
+    // Screenshot the side panel UI (shown as if on a Meet tab).
     const pop = await browser.newPage();
-    await pop.setViewport({ width: 324, height: 520 });
-    await pop.goto(new URL('/popup.html', sw.url()).href);
-    await pop.evaluate(() => { document.getElementById('main').hidden = false; document.getElementById('no-meet').hidden = true; });
-    await pop.screenshot({ path: `${root}.output/e2e/popup.png` });
+    await pop.setViewport({ width: 360, height: 720 });
+    // Answer as an idle Meet tab would, so the panel shows its settings.
+    await pop.evaluateOnNewDocument(() => {
+      const idle = { status: 'idle', outgoing: true, incoming: null, target: null, micHooks: 1, reconnects: 0, engine: 'gemini', voice: 'achird',
+        timings: { start: [], tail: [] }, playback: null, error: null, notice: null, errorCode: null, lastCaption: { heard: '', said: '' } };
+      chrome.tabs.sendMessage = async () => idle;
+      localStorage.setItem('inOn', '1');
+    });
+    await pop.goto(new URL('/sidepanel.html', sw.url()).href);
+    await sleep(1500);
+    await pop.screenshot({ path: `${root}.output/e2e/sidepanel.png` });
   }
   await send({ type: 'stop' });
   await sleep(1500); // the last turn is flushed to the log on stop

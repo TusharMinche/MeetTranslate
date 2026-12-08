@@ -1,0 +1,6 @@
+allowBuilds:
+  protobufjs: false # dep of @google/genai; its postinstall isn't needed
+  sharp: false
+  unrs-resolver: false
+minimumReleaseAgeExclude:
+  - '@google/genai@3.8.0'

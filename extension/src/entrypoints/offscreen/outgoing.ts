@@ -1,5 +1,5 @@
 import { defaultVoice, type VoiceEngine } from '@/lib/config';
-import { LiveTranslateSession, capturePcm } from '@/lib/live-session';
+import { LiveTranslateSession, capturePcm, type TokenSource } from '@/lib/live-session';
 import { int16ToBase64, rms, rmsBase64 } from '@/lib/pcm';
 import type { FromOffscreen } from '@/lib/protocol';
 import { checkTts, createTts, type TtsEngine } from '@/lib/tts';
@@ -34,7 +34,7 @@ export class OutgoingTranslator {
   private ttsCarry: Uint8Array | null = null;
 
   constructor(
-    private apiKey: string,
+    private tokens: TokenSource,
     private target: string,
     private engine: VoiceEngine,
     private voice: string,
@@ -65,7 +65,7 @@ export class OutgoingTranslator {
     //    audio; with a paid engine it's ignored, so any preset will do there.
     this.live = new LiveTranslateSession(
       {
-        apiKey: this.apiKey,
+        tokens: this.tokens,
         target: this.target,
         voice: this.engine === 'gemini' ? this.voice : defaultVoice('gemini'),
         instruction: this.instruction,
@@ -78,7 +78,7 @@ export class OutgoingTranslator {
         onReconnecting: (attempt, reason) => this.send({ type: 'reconnecting', attempt, reason }),
         onReconnected: (ms, reason, resumed) => this.send({ type: 'reconnected', ms, reason, resumed }),
         onVoiceChanged: (voice, ms) => this.send({ type: 'voice-changed', voice, ms }),
-        onFailed: (message) => this.send({ type: 'error', message }),
+        onFailed: (message, code) => this.send({ type: 'error', message, code }),
       },
     );
     debug.dropSession = () => this.live?.drop();

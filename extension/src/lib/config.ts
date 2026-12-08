@@ -1,5 +1,5 @@
 /**
- * Settings that are easy to change by hand. The popup can override the
+ * Settings that are easy to change by hand. The side panel can override the
  * target language and voice; the full picker arrives in step 3.
  *
  * BCP-47 code of the language the OTHER person should hear, e.g. "en", "hi",

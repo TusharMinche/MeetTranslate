@@ -8,7 +8,7 @@ document.getElementById('allow')!.addEventListener('click', async () => {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     stream.getTracks().forEach((t) => t.stop());
-    result.textContent = 'Done. Close this tab and press Start in the popup again.';
+    result.textContent = 'Done. Close this tab and press Start in the side panel again.';
   } catch (e) {
     result.textContent = `Not granted (${(e as Error).name}). Check chrome://settings/content/microphone.`;
   }

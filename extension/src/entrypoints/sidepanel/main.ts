@@ -7,12 +7,14 @@ import {
   defaultVoice,
   type VoiceEngine,
 } from '@/lib/config';
+import { LANGUAGES, isLanguage } from '@/lib/languages';
 import { formatLog } from '@/lib/log-format';
-import { LOG_KEY, type BridgeState, type LogEntry, type PopupRequest } from '@/lib/protocol';
+import { LOG_KEY, type AccountReply, type BackgroundRequest, type BridgeState, type LogEntry, type PopupRequest } from '@/lib/protocol';
 
 /**
- * Control panel. It talks straight to the bridge content script in the active
- * tab; the real side panel comes in step 3.
+ * Side panel: stays open beside the call (a popup closes on every click
+ * outside it). It follows the active tab and talks straight to that tab's
+ * bridge content script; sign-in and minutes go through the background.
  *
  * Two directions, each with its own switch:
  *   You speak → they hear   (my mic → Meet; language, engine, voice)
@@ -43,41 +45,70 @@ for (const [box, key] of [
   });
 }
 
-// ─── Languages: a few shortcuts plus a free code field, for each direction ───
-const target = $<HTMLInputElement>('target');
-const myLang = $<HTMLInputElement>('my-lang');
-target.value = localStorage.getItem('target') ?? DEFAULT_TARGET_LANGUAGE;
-myLang.value = localStorage.getItem('myLang') ?? DEFAULT_MY_LANGUAGE;
-const langSegs = [...document.querySelectorAll<HTMLElement>('.seg[data-for]')];
-function renderLang() {
-  for (const seg of langSegs) {
-    const code = $<HTMLInputElement>(seg.dataset.for!).value.trim().toLowerCase();
-    for (const b of seg.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.code === code));
+// ─── Languages: all 78, recently used ones first ─────────────────────────────
+// A native <select>: keyboard type-ahead ("ma" → Marathi) and screen readers
+// work for free, which a custom dropdown would have to rebuild.
+const target = $<HTMLSelectElement>('target');
+const myLang = $<HTMLSelectElement>('my-lang');
+const recent = (): string[] => {
+  try {
+    return (JSON.parse(localStorage.getItem('recentLangs') ?? '[]') as string[]).filter(isLanguage).slice(0, 4);
+  } catch {
+    return [];
   }
+};
+function fillLanguages(select: HTMLSelectElement, value: string) {
+  const option = (code: string) => new Option(LANGUAGES.find((l) => l.code === code)!.name, code);
+  const groups: HTMLOptGroupElement[] = [];
+  const r = recent();
+  if (r.length) {
+    const g = document.createElement('optgroup');
+    g.label = 'Recent';
+    g.append(...r.map(option));
+    groups.push(g);
+  }
+  const all = document.createElement('optgroup');
+  all.label = 'All languages';
+  all.append(...LANGUAGES.map((l) => option(l.code)));
+  select.replaceChildren(...groups, all);
+  select.value = value;
+}
+function rememberLanguages(...codes: string[]) {
+  const list = [...new Set([...codes, ...recent()])].slice(0, 4);
+  localStorage.setItem('recentLangs', JSON.stringify(list));
+}
+const savedLang = (key: string, fallback: string) => {
+  const v = localStorage.getItem(key);
+  return isLanguage(v) ? v : fallback;
+};
+function renderLang(them = savedLang('target', DEFAULT_TARGET_LANGUAGE), me = savedLang('myLang', DEFAULT_MY_LANGUAGE)) {
+  fillLanguages(target, them);
+  fillLanguages(myLang, me);
   renderEngineNote();
 }
-for (const seg of langSegs) {
-  const input = $<HTMLInputElement>(seg.dataset.for!);
-  const key = input === target ? 'target' : 'myLang';
-  for (const b of seg.querySelectorAll('button')) {
-    b.addEventListener('click', () => {
-      input.value = b.dataset.code!;
-      localStorage.setItem(key, input.value);
-      renderLang();
-    });
-  }
-  input.addEventListener('input', () => {
-    localStorage.setItem(key, input.value.trim());
-    renderLang();
+for (const [select, key] of [
+  [target, 'target'],
+  [myLang, 'myLang'],
+] as const) {
+  select.addEventListener('change', () => {
+    localStorage.setItem(key, select.value);
+    renderEngineNote();
   });
 }
-const code = (input: HTMLInputElement, fallback: string) => input.value.trim().toLowerCase() || fallback;
 
 // ─── Outgoing voice: engine + voice ──────────────────────────────────────────
 // Each engine remembers its own voice (localStorage "voice-<engine>").
 const voice = $<HTMLSelectElement>('voice');
 const engineSeg = $('engine-seg');
-const isEngine = (x: unknown): x is VoiceEngine => ENGINES.some((e) => e.id === x);
+// Paid voices are a dev-only comparison: offered only when this build has their keys.
+const engines = ENGINES.filter(
+  (e) =>
+    e.id === 'gemini' ||
+    (e.id === 'elevenlabs' && !!import.meta.env.WXT_ELEVENLABS_API_KEY) ||
+    (e.id === 'sarvam' && !!import.meta.env.WXT_SARVAM_API_KEY),
+);
+engineSeg.hidden = engines.length < 2;
+const isEngine = (x: unknown): x is VoiceEngine => engines.some((e) => e.id === x);
 let engine: VoiceEngine = isEngine(localStorage.getItem('engine')) ? (localStorage.getItem('engine') as VoiceEngine) : DEFAULT_ENGINE;
 
 const savedVoice = (e: VoiceEngine, key = `voice-${e}`) => {
@@ -86,7 +117,7 @@ const savedVoice = (e: VoiceEngine, key = `voice-${e}`) => {
   return VOICES[e].some((x) => x.id === v) ? v! : defaultVoice(e);
 };
 
-const engineButtons = ENGINES.map((e) => {
+const engineButtons = engines.map((e) => {
   const b = document.createElement('button');
   b.textContent = e.label;
   b.addEventListener('click', () => {
@@ -99,7 +130,7 @@ const engineButtons = ENGINES.map((e) => {
 });
 
 function renderVoices(selected = savedVoice(engine)) {
-  ENGINES.forEach((e, i) => engineButtons[i]!.setAttribute('aria-pressed', String(e.id === engine)));
+  engines.forEach((e, i) => engineButtons[i]!.setAttribute('aria-pressed', String(e.id === engine)));
   voice.replaceChildren(...VOICES[engine].map((v) => new Option(v.label, v.id)));
   voice.value = VOICES[engine].some((v) => v.id === selected) ? selected : defaultVoice(engine);
   renderEngineNote();
@@ -107,14 +138,15 @@ function renderVoices(selected = savedVoice(engine)) {
 
 function renderEngineNote() {
   const note = $('engine-note');
-  const c = target.value.trim().toLowerCase().split('-')[0];
+  const c = target.value.split('-')[0];
   const warning =
     engine === 'elevenlabs' && c === 'mr'
       ? "ElevenLabs Flash can't speak Marathi. Try Sarvam"
       : engine === 'sarvam' && c && !['en', 'hi', 'mr', 'bn', 'gu', 'kn', 'pa', 'ta', 'te', 'ml', 'od'].includes(c)
         ? 'Sarvam only speaks Indian languages and Indian English'
         : null;
-  note.textContent = warning ?? ENGINES.find((e) => e.id === engine)!.note;
+  note.textContent = warning ?? (engines.length > 1 ? ENGINES.find((e) => e.id === engine)!.note : '');
+  note.hidden = !note.textContent;
   note.classList.toggle('warn', !!warning);
 }
 
@@ -159,9 +191,12 @@ const STATUS_TEXT: Record<BridgeState['status'], string> = {
 };
 
 function render() {
-  $('no-meet').hidden = !!state;
-  $('main').hidden = !state;
-  if (!state) return;
+  const signedOut = !account?.ok && account?.code === 'signed-out' && !isRunning();
+  $('signin').hidden = !signedOut;
+  $('no-meet').hidden = signedOut || !!state;
+  $('main').hidden = signedOut || !state;
+  renderAccount();
+  if (!state || signedOut) return;
   const running = isRunning();
   const inc = state.incoming;
 
@@ -172,7 +207,7 @@ function render() {
     STATUS_TEXT[state.status] + (running && pair ? ` · ${pair}` : '') + (reconnects ? ` · ${reconnects}× reconnected` : '');
 
   // While running, the settings that need a restart are locked.
-  for (const el of [outOn, inOn, target, myLang, ...engineButtons, ...document.querySelectorAll<HTMLButtonElement>('.seg[data-for] button')]) {
+  for (const el of [outOn, inOn, target, myLang, ...engineButtons]) {
     el.disabled = running;
   }
   $('main').classList.toggle('running', running);
@@ -188,6 +223,7 @@ function render() {
   $('error').hidden = !state.error;
   $('error-text').textContent = state.error ?? '';
   $('perm').hidden = state.errorCode !== 'mic-permission';
+  $('error-sign-in').hidden = state.errorCode !== 'signed-out';
   $('notice').hidden = !running || !state.notice;
   $('notice').textContent = state.notice ?? '';
 
@@ -246,10 +282,11 @@ $('toggle').addEventListener('click', async () => {
     state = await ask({ type: 'stop' });
     return render();
   }
-  const them = code(target, DEFAULT_TARGET_LANGUAGE);
-  const me = code(myLang, DEFAULT_MY_LANGUAGE);
+  const them = target.value;
+  const me = myLang.value;
   localStorage.setItem('target', them);
   localStorage.setItem('myLang', me);
+  rememberLanguages(...(inOn.checked ? [me] : []), ...(outOn.checked ? [them] : []));
   let incoming;
   if (inOn.checked && tabId !== undefined) {
     // Tab capture must start from a user action on the extension (this click).
@@ -260,12 +297,44 @@ $('toggle').addEventListener('click', async () => {
       incoming = { streamId, target: me, voice: inVoice.value };
     } catch (e) {
       $('error').hidden = false;
-      $('error-text').textContent = `Could not capture this tab's audio: ${(e as Error).message ?? e}`;
+      // Chrome only lets us capture a tab the extension was invoked on.
+      $('error-text').textContent = `Could not capture this tab's audio (${(e as Error).message ?? e}). Click the MeetTranslate icon in the toolbar while on the Meet tab, then press Start again.`;
       return;
     }
   }
   state = await ask({ type: 'start', outgoing: outOn.checked, target: them, engine, voice: voice.value, incoming });
   render();
+  renderLang(them, me); // move them into "Recent"
+});
+
+// ─── Account: Google sign-in and today's minutes (via the background) ────────
+let account: AccountReply | null = null;
+const bg = (m: BackgroundRequest) => browser.runtime.sendMessage(m) as Promise<AccountReply>;
+async function refreshAccount(interactive = false) {
+  account = await bg({ type: 'account', interactive }).catch(() => null);
+  render();
+}
+function renderAccount() {
+  const a = account?.ok ? account : null;
+  // e.g. the backend is down: say so here rather than failing at Start.
+  const problem = account && !account.ok && account.code !== 'signed-out' ? account.error : '';
+  $('account').hidden = !a && !problem;
+  $('sign-out').hidden = !a;
+  $('email').textContent = a?.email ?? problem;
+  if (!a) return void ($('minutes').textContent = '');
+  $('minutes').textContent = `${a.usedMinutes} / ${a.limitMinutes} min today`;
+  $('minutes').classList.toggle('low', a.limitMinutes - a.usedMinutes < 10);
+}
+for (const id of ['sign-in', 'error-sign-in']) {
+  $(id).addEventListener('click', async () => {
+    await refreshAccount(true);
+    $('signin-error').textContent = account && !account.ok && account.code !== 'signed-out' ? account.error : '';
+  });
+}
+$('sign-out').addEventListener('click', async () => {
+  if (isRunning()) state = await ask({ type: 'stop' });
+  await bg({ type: 'sign-out' });
+  await refreshAccount();
 });
 
 $('perm').addEventListener('click', () => {
@@ -303,26 +372,35 @@ renderLang();
 renderVoices();
 void renderLogCount();
 
-const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-tabId = tab?.id;
-state = await ask({ type: 'status' });
-// Reopening the popup mid-call: show what's actually in use.
-if (isRunning() && state) {
-  outOn.checked = state.outgoing;
-  inOn.checked = !!state.incoming;
-  engine = state.engine;
-  if (state.target) target.value = state.target;
-  if (state.incoming) {
-    myLang.value = state.incoming.target;
-    inVoice.value = state.incoming.voice;
-  }
-  renderLang();
-  renderVoices(state.voice);
-}
-render();
-// Poll while open so delays and captions update live.
-setInterval(async () => {
+/** The panel stays open across tabs, so follow whichever tab is active. */
+async function followActiveTab() {
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  const changed = tab?.id !== tabId;
+  tabId = tab?.id;
   state = await ask({ type: 'status' });
+  // Opening the panel mid-call (or switching to the tab that's translating):
+  // show what's actually in use.
+  if (changed && isRunning() && state) {
+    outOn.checked = state.outgoing;
+    inOn.checked = !!state.incoming;
+    if (isEngine(state.engine)) engine = state.engine;
+    renderLang(state.target ?? undefined, state.incoming?.target);
+    if (state.incoming) inVoice.value = state.incoming.voice;
+    renderVoices(state.voice);
+  }
+}
+
+await followActiveTab();
+render();
+void refreshAccount();
+// Poll while open so delays and captions update live.
+let wasRunning = false;
+setInterval(async () => {
+  await followActiveTab();
   render();
   await renderLogCount();
+  // A call just ended: show the new minute count.
+  if (wasRunning && !isRunning()) void refreshAccount();
+  wasRunning = isRunning();
 }, 500);
+setInterval(() => void refreshAccount(), 60_000);

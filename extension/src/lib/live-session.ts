@@ -15,6 +15,35 @@ import { INPUT_SAMPLE_RATE, MODEL } from './config';
 const RETRY_DELAYS_MS = [0, 500, 1000, 2000, 4000, 8000];
 /** Audio kept while disconnected and sent once reconnected. */
 const BUFFER_MAX_MS = 3000;
+/** Connections one backend token allows (backend/src/lib/gemini.ts USES). */
+const TOKEN_USES = 10;
+/** Get a new token this long before the current one's time slot ends. */
+const RENEW_BEFORE_MS = 60_000;
+
+/** A short-lived Gemini token from our backend, locked to one language and voice. */
+export interface LiveToken {
+  token: string;
+  expiresAt: number;
+}
+
+/**
+ * Where tokens come from. Errors with `fatal` set (signed out, daily limit)
+ * stop the retries; `code` tells the UI what to show.
+ */
+export interface TokenSource {
+  get(target: string, voice: string): Promise<LiveToken>;
+  /** The direction stopped: stop charging its minutes. */
+  end(): void;
+}
+export class TokenError extends Error {
+  constructor(
+    message: string,
+    public code: 'signed-out' | 'limit' | null,
+    public fatal: boolean,
+  ) {
+    super(message);
+  }
+}
 
 export interface LiveCallbacks {
   /** base64 PCM16 @ 24 kHz from the model. */
@@ -23,12 +52,12 @@ export interface LiveCallbacks {
   onReconnecting(attempt: number, reason: string): void;
   onReconnected(ms: number, reason: string, resumed: boolean): void;
   onVoiceChanged(voice: string, ms: number): void;
-  /** Gave up reconnecting. */
-  onFailed(message: string): void;
+  /** Gave up reconnecting. `code` is set when the backend refused a token. */
+  onFailed(message: string, code: 'signed-out' | 'limit' | null): void;
 }
 
 export interface LiveOptions {
-  apiKey: string;
+  tokens: TokenSource;
   target: string;
   voice: string;
   instruction?: string;
@@ -38,7 +67,8 @@ export interface LiveOptions {
 }
 
 export class LiveTranslateSession {
-  private ai: GoogleGenAI;
+  private token: (LiveToken & { uses: number }) | null = null;
+  private renewTimer: ReturnType<typeof setTimeout> | null = null;
   private session: Session | null = null;
   /** Bumped per connection, so callbacks from a replaced one are ignored. */
   private generation = 0;
@@ -53,9 +83,7 @@ export class LiveTranslateSession {
   constructor(
     private opts: LiveOptions,
     private cb: LiveCallbacks,
-  ) {
-    this.ai = new GoogleGenAI({ apiKey: opts.apiKey, httpOptions: { apiVersion: 'v1beta' } });
-  }
+  ) {}
 
   get voice() {
     return this.opts.voice;
@@ -87,6 +115,7 @@ export class LiveTranslateSession {
     if (voice === this.opts.voice || this.closed) return;
     this.opts.voice = voice;
     this.resumeHandle = undefined;
+    this.token = null; // the voice is locked into the token
     void this.reconnect(`switching voice to ${voice}`, 'voice');
   }
 
@@ -96,7 +125,10 @@ export class LiveTranslateSession {
   }
 
   close() {
+    if (this.closed) return;
     this.closed = true;
+    if (this.renewTimer) clearTimeout(this.renewTimer);
+    this.opts.tokens.end();
     try {
       this.session?.close();
     } catch {
@@ -112,11 +144,43 @@ export class LiveTranslateSession {
     }
   }
 
+  /**
+   * A client for the next connection. Every connection, a resume included,
+   * uses up one of the token's uses (measured: spikes/token-spike.mjs), so a
+   * new token is fetched when the uses or the time slot run out.
+   */
+  private async client(): Promise<GoogleGenAI> {
+    const t = this.token;
+    if (!t || t.uses >= TOKEN_USES || t.expiresAt - Date.now() < RENEW_BEFORE_MS / 2) {
+      this.token = { ...(await this.opts.tokens.get(this.opts.target, this.opts.voice)), uses: 0 };
+      this.scheduleRenewal(this.token.expiresAt);
+    }
+    this.token!.uses++;
+    return new GoogleGenAI({ apiKey: this.token!.token, httpOptions: { apiVersion: 'v1beta' } });
+  }
+
+  /**
+   * A token's time slot ends at `expiresAt` (that's how the backend counts
+   * minutes). Shortly before, hand over to a connection on a new token, the
+   * same way as on goAway: the old one keeps translating until then.
+   */
+  private scheduleRenewal(expiresAt: number) {
+    if (this.renewTimer) clearTimeout(this.renewTimer);
+    // Halfway through a short slot (near the daily limit), else 1 min before the end.
+    const left = expiresAt - Date.now();
+    const ms = Math.max(left / 2, left - RENEW_BEFORE_MS);
+    this.renewTimer = setTimeout(() => {
+      this.token = null;
+      void this.reconnect('renewing its time slot');
+    }, ms);
+  }
+
   /** Opens a connection. Its callbacks only act while it is the current one. */
   private async connect(): Promise<Session> {
+    const ai = await this.client();
     const gen = ++this.generation;
     const isCurrent = () => gen === this.generation && !this.closed;
-    return this.ai.live.connect({
+    return ai.live.connect({
       model: MODEL,
       config: {
         responseModalities: [Modality.AUDIO],
@@ -159,6 +223,7 @@ export class LiveTranslateSession {
     this.reconnecting = true;
     const t0 = Date.now();
     let lastError = why;
+    let fatal: TokenError | null = null;
     for (let attempt = 0; attempt < RETRY_DELAYS_MS.length && !this.closed; attempt++) {
       if (RETRY_DELAYS_MS[attempt]) await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
       if (this.closed) break;
@@ -185,6 +250,13 @@ export class LiveTranslateSession {
         return;
       } catch (e) {
         lastError = (e as Error)?.message ?? String(e);
+        // Signed out or out of minutes: retrying won't help.
+        if (e instanceof TokenError && e.fatal) {
+          fatal = e;
+          break;
+        }
+        // The token may be the problem (used up, expired): fetch a new one.
+        if (/token/i.test(lastError)) this.token = null;
         console.warn(`[MeetTranslate] ${this.opts.label} reconnect attempt ${attempt + 1} failed: ${lastError}`);
         // A stale or unsupported handle can make every attempt fail: drop it.
         if (this.resumeHandle) this.resumeHandle = undefined;
@@ -192,7 +264,9 @@ export class LiveTranslateSession {
       }
     }
     this.reconnecting = false;
-    if (!this.closed) this.cb.onFailed(`Lost the ${this.opts.label} translator and could not reconnect: ${lastError}`);
+    if (this.closed) return;
+    if (fatal) this.cb.onFailed(fatal.message, fatal.code);
+    else this.cb.onFailed(`Lost the ${this.opts.label} translator and could not reconnect: ${lastError}`, null);
   }
 
   private onMessage(m: LiveServerMessage, fromCurrent: boolean) {

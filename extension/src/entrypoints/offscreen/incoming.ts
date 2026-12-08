@@ -1,5 +1,5 @@
 import { OUTPUT_SAMPLE_RATE } from '@/lib/config';
-import { LiveTranslateSession, capturePcm } from '@/lib/live-session';
+import { LiveTranslateSession, capturePcm, type TokenSource } from '@/lib/live-session';
 import { base64ToFloat32, int16ToBase64, rms, rmsBase64 } from '@/lib/pcm';
 import type { FromOffscreen, IncomingConfig } from '@/lib/protocol';
 import { OUTPUT_THRESHOLD, TurnTracker, type Turn } from '@/lib/turn-tracker';
@@ -33,7 +33,7 @@ export class IncomingTranslator {
   private stopped = false;
 
   constructor(
-    private apiKey: string,
+    private tokens: TokenSource,
     private cfg: IncomingConfig,
     private chunkMs: number,
     private send: (m: FromOffscreen) => void,
@@ -43,7 +43,7 @@ export class IncomingTranslator {
 
   async start() {
     // 1. Meet's tab audio. The stream id came from chrome.tabCapture in the
-    //    popup (needs the user's click on the extension).
+    //    side panel (needs the user to have clicked the extension on this tab).
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: this.cfg.streamId } },
     } as unknown as MediaStreamConstraints);
@@ -55,14 +55,14 @@ export class IncomingTranslator {
 
     // 3. Translator into my language.
     this.live = new LiveTranslateSession(
-      { apiKey: this.apiKey, target: this.cfg.target, voice: this.cfg.voice, chunkMs: this.chunkMs, label: 'incoming' },
+      { tokens: this.tokens, target: this.cfg.target, voice: this.cfg.voice, chunkMs: this.chunkMs, label: 'incoming' },
       {
         onAudio: (data) => this.onModelAudio(data),
         onText: (heard, said) => this.onModelText(heard, said),
         onReconnecting: (attempt, reason) => this.send({ type: 'reconnecting', attempt, reason, dir: 'in' }),
         onReconnected: (ms, reason, resumed) => this.send({ type: 'reconnected', ms, reason, resumed, dir: 'in' }),
         onVoiceChanged: (voice, ms) => this.send({ type: 'voice-changed', voice, ms, dir: 'in' }),
-        onFailed: (message) => this.send({ type: 'error', message }),
+        onFailed: (message, code) => this.send({ type: 'error', message, code }),
       },
     );
     debug.dropIncoming = () => this.live?.drop();

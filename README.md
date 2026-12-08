@@ -2,11 +2,13 @@
 
 Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-translates Google Meet calls with Google's `gemini-4-live-translate`. Decisions and build order: [BRIEF.md](BRIEF.md).
 
-**Status: step 2 (both directions).**
+**Status: step 3 (side panel, all 78 languages, token backend with Google sign-in).**
 - **You speak → they hear** (step 1): the others hear your speech translated, instead of your voice.
 - **They speak → you hear** (step 2): you hear the others translated into your language, with their own voice muted so the two don't overlap, plus live captions.
 
-Each direction has its own switch, language and voice in the popup.
+Each direction has its own switch, language and voice in the **side panel**, which stays open beside the call. Any of the model's 78 languages can be picked for either direction.
+
+The Gemini API key lives only on the **backend** (`backend/`, Next.js). The extension signs in with Google and gets short-lived Gemini tokens from it; each user has a number of free minutes per day.
 
 ## How it works
 
@@ -20,7 +22,7 @@ Each direction has its own switch, language and voice in the popup.
  │ 24 kHz PCM ─► transGain ─► bus ─► Meet's mic   │ script       │         │ (16 kHz PCM, 100 ms chunks)    │
  └───────────────────────────────┘                 └──────────────┘         │ ─► Gemini Live ─► 24 kHz PCM   │
                                                        ▲   │ ensure-offscreen └────────────────────────────────┘
-                                          popup ───────┘   └──────────────► background service worker
+                                     side panel ───────┘   └──────────────► background service worker
 ```
 
 | Piece | File | Why it exists |
@@ -29,69 +31,119 @@ Each direction has its own switch, language and voice in the popup.
 | Bridge (isolated content script) | `extension/src/entrypoints/meet-bridge.content.ts` | MAIN-world code can't use extension APIs. The bridge relays between the page and the extension and owns the session's lifetime (one Port per translation). |
 | Offscreen document | `extension/src/entrypoints/offscreen/` | MV3 service workers have no Web Audio or `getUserMedia` and get stopped when idle. The offscreen page runs both translators (`outgoing.ts`, `incoming.ts`) and measures lag. |
 | Gemini session | `extension/src/lib/live-session.ts` | One self-healing Live translate connection (reconnect, resume, buffering), shared by both directions. |
-| Background | `extension/src/entrypoints/background.ts` | Only creates the offscreen document (only one is allowed per extension). |
+| Background | `extension/src/entrypoints/background.ts` | Creates the offscreen document (only one is allowed per extension), relays token and sign-in requests to the backend, opens the side panel on the toolbar icon. |
 | Mic permission page | `extension/src/entrypoints/mic-permission/` | Offscreen pages can't show a permission prompt, so you grant mic access once on a visible page of the same origin. |
-| Popup | `extension/src/entrypoints/popup/` | Start/Stop, target language, voice engine and voice, live captions, delay, log download. |
+| Side panel | `extension/src/entrypoints/sidepanel/` | Sign-in and minutes, Start/Stop, both languages, voice engine and voice, live captions, delay, log download. Follows the active tab. |
+| Backend client | `extension/src/lib/backend.ts` | Runs in the background: Google sign-in (`chrome.identity`) and Gemini tokens from our backend. |
+| Languages | `extension/src/lib/languages.ts` | The 78 languages the translate model supports. |
 | Paid voices | `extension/src/lib/tts.ts` | Optional: reads Gemini's translated text aloud with ElevenLabs or Sarvam instead of Gemini's own voice. |
 
 **Change the defaults** in `extension/src/lib/config.ts`:
-- `DEFAULT_TARGET_LANGUAGE`: also editable in the popup as a BCP-47 code.
-- `VOICES`: the voices the popup offers per engine. The first is the default (Gemini: `achird`, male, chosen by ear). Any Gemini id from `GET /v1beta/voices?type=prebuilt` works (2,150 voices, including Indian English, Hindi and Marathi ones).
+- `DEFAULT_TARGET_LANGUAGE` / `DEFAULT_MY_LANGUAGE`: the side panel's first-run choices.
+- `VOICES`: the voices the side panel offers per engine. The first is the default (Gemini: `achird`, male, chosen by ear). Any Gemini id from `GET /v1beta/voices?type=prebuilt` works (2,150 voices, including Indian English, Hindi and Marathi ones).
 - `CHUNK_MS`: the mic chunk size.
 
 ### They speak → you hear (incoming)
 
 ```
- popup ── chrome.tabCapture.getMediaStreamId(Meet tab) ──► bridge ──► offscreen document
-                                                                       Meet tab audio ─┬─► AudioWorklet (16 kHz) ─► Gemini Live (target = my language)
-                                                                                       │                              │ 24 kHz PCM
-                                                                                       └─► original × 0.2–1 ──┬───────┴─► translation
-                                                                                                              └─► your speakers / headphones
+ side panel ── chrome.tabCapture.getMediaStreamId(Meet tab) ──► bridge ──► offscreen document
+                                                                            Meet tab audio ─► AudioWorklet (16 kHz) ─► Gemini Live (target = my language)
+                                                                                                                         │ 24 kHz PCM
+                                                                                                                         └─► your headphones
 ```
 
-- **Tab capture** needs a click on the extension, so the popup asks for a stream id when you press Start and hands it to the offscreen page (ids last a few seconds and work once).
+- **Tab capture** needs the extension to have been invoked on that tab (clicking its toolbar icon, which also opens the side panel). The side panel asks for a stream id when you press Start and hands it to the offscreen page (ids last a few seconds and work once).
 - **Capturing a tab mutes it** for you, so the offscreen page plays the call back itself. It deliberately doesn't play the original: it arrives ~3 s before its translation, so you'd hear two voices over each other. You hear only the translation. The trade-off: someone who already speaks your language gets no translation, so you won't hear them while this direction is on.
 - **No loop:** Meet never plays your own voice back to you, so your outgoing translation isn't translated again.
 - **Incoming voices** are Gemini presets only. The paid voices (ElevenLabs, Sarvam) are outgoing only for now.
 
+### Backend, sign-in and minutes (step 3)
+
+```
+ side panel ── "Sign in with Google" ──► chrome.identity.getAuthToken ──► Google access token (cached by Chrome)
+
+ offscreen (translator) ── live-token {dir, target, voice} ──► background ── Bearer <Google token> ──► backend /api/session
+                                                                                                        │ 1. tokeninfo: issued to OUR client id?
+                                                                                                        │ 2. Postgres: minutes left today?
+                                                                                                        │ 3. Gemini authTokens.create (locked config)
+ offscreen ◄──────────── { token, expiresAt } ◄──────────────────────────────────────────────────────────┘
+ offscreen ══ WebSocket with the token ══► Gemini Live (audio never passes through our server)
+```
+
+- **Why a backend at all:** anything inside an extension can be read by whoever installs it. The Gemini key stays on the server; the extension only gets **ephemeral tokens**.
+- **Locked tokens:** each token is minted for one direction with the model, target language, voice and audio settings locked (`lockAdditionalFields: []`). A user holding it can't switch to another model or use it as a general chatbot. Tested: a token locked to German still translated into German when the client asked for French.
+- **Reconnects use up a token:** Google's docs say resuming a session doesn't count as a use, but measured (`spikes/token-spike.mjs`) it does: a single-use token can't reconnect. So each token allows 10 connections and lasts one **time slot** (up to 30 min).
+- **Minutes per day:** a slot is a row in `leases` (Postgres; Neon in production). Usage today = the sum of slot lengths, cut short when you stop, change voice or renew. Each direction counts separately. At the limit (`DAILY_MINUTES`, default 60, UTC day) the backend refuses new slots and the side panel says why. Starting a slot locks the user's row, so two directions starting at once can't both slip past the limit.
+- **Renewal:** a minute before a slot ends, the translator fetches a new token and hands over to a new connection the same way as on `goAway` (the old one keeps translating meanwhile; measured: no gap).
+- **Sign-in:** `chrome.identity.getAuthToken` with the `openid email` scopes. The backend asks Google's `tokeninfo` who the token belongs to and **rejects tokens issued to any other OAuth client**, otherwise any Google token from any app would work. The background service worker does all of this: offscreen pages can't use `chrome.identity`.
+- **Dev sign-in:** a test can't sign in to Google, so a non-production backend also accepts `Bearer dev.<DEV_AUTH_SECRET>` (extension: `WXT_DEV_AUTH_SECRET`).
+
+| Endpoint | Does |
+|---|---|
+| `POST /api/session {dir, target, voice}` | Starts (or renews) a slot, returns `{token, expiresAt}`. 401 signed out, 429 limit. |
+| `POST /api/session/end {dir}` | Ends the slot when you stop. |
+| `GET /api/me` | Email and today's minutes, for the side panel. |
+
 ## Setup
+
+**1. Backend** (Node 22+, Postgres):
+
+```bash
+cd backend
+pnpm install
+cp .env.example .env.local   # GEMINI_API_KEY, DATABASE_URL, GOOGLE_CLIENT_ID, DEV_AUTH_SECRET
+pnpm db:migrate              # creates the tables (safe to re-run)
+pnpm dev                     # http://localhost:3000
+pnpm smoke                   # optional: 13 checks against the running server, incl. a real Gemini session
+```
+
+`DATABASE_URL`: a Neon project (Neon console → Connect → **pooled** connection string), or any local Postgres.
+
+**2. Google sign-in** (once). Without it, use the dev sign-in from step 3 below.
+1. [Google Cloud Console](https://console.cloud.google.com/) → create or pick a project → **Google Auth Platform** → set up the consent screen (External, testing; add yourself as a test user).
+2. **Clients → Create client → Chrome Extension**, Item ID `laecdfeocaebndjngbjnbgpdhgbmkiic`. The manifest's `key` pins unpacked installs to that id.
+3. Put the client id in both `backend/.env.local` (`GOOGLE_CLIENT_ID`) and `extension/.env.local` (`WXT_GOOGLE_CLIENT_ID`).
+
+**3. Extension:**
 
 ```bash
 cd extension
 pnpm install
-cp .env.example .env.local   # then put your Gemini key in WXT_GEMINI_API_KEY
-                             # optional: WXT_ELEVENLABS_API_KEY, WXT_SARVAM_API_KEY
+cp .env.example .env.local   # WXT_BACKEND_URL, WXT_GOOGLE_CLIENT_ID
+                             # or, before step 2: WXT_DEV_AUTH_SECRET = the backend's DEV_AUTH_SECRET
+                             # optional, dev only: WXT_ELEVENLABS_API_KEY, WXT_SARVAM_API_KEY
 pnpm build                   # output: extension/.output/chrome-mv3
 ```
 
-The keys are inlined into the **local** build only (the offscreen bundle). Never share `.output/` or a zip of it. Step 3 replaces this with ephemeral tokens from `backend/`.
+There's no Gemini key in the extension any more (the build was checked for it). The optional paid-voice keys are still inlined into a local build, and the side panel only offers those voices when their keys are present: never share a build that has them.
 
 ## Test in a real Meet
 
 You need **headphones**. Without them the mic hears the call audio, and there's no echo guard yet.
 
-1. **Load the extension.** In Chrome go to `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked** and pick `extension/.output/chrome-mv3`. Pin the MeetTranslate icon.
-2. **Grant the extension mic access once.** Open `meet.new` (or any Meet tab), click the icon and press **Start translating**. The first time it shows *"no microphone permission"* and an **Allow microphone** button. Click it, allow in the tab that opens, close that tab.
-3. **Set up the other person.** Either:
+1. **Load the extension.** Start the backend (`cd backend && pnpm dev`). In Chrome go to `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked** and pick `extension/.output/chrome-mv3`. Pin the MeetTranslate icon.
+2. **Open the side panel and sign in.** On the Meet tab, click the MeetTranslate icon: the side panel opens. Click **Sign in with Google** (skipped with the dev sign-in). The bar at the top shows your email and today's minutes.
+3. **Grant the extension mic access once.** Press **Start translating**. The first time it shows *"no microphone permission"* and an **Allow microphone** button. Click it, allow in the tab that opens, close that tab.
+4. **Set up the other person.** Either:
    - **Second device (best):** join the same meeting from your phone or another laptop. That's the other person.
    - **Same laptop:** open a second Chrome profile *without* the extension (profile menu → Add), join the same meeting there and **mute its mic**. You'll hear "the other person's side" in your headphones from that profile's tab.
-4. **Reload the Meet tab in your main profile** if it was open before you loaded the extension. The page script must run before Meet's code. Join the call. The popup should say *"Meet's mic is routed through the extension"*.
-5. **Pick the voice.** Choose who speaks the translation:
+5. **Reload the Meet tab in your main profile** if it was open before you loaded the extension. The page script must run before Meet's code. Join the call. The side panel should say *"Meet's mic is routed through the extension"*.
+6. **Pick the voice.** Choose who speaks the translation:
    - **Gemini** (free): the translate model's own voice. One connection, lowest delay. Default Achird, male.
    - **ElevenLabs** (paid, needs `WXT_ELEVENLABS_API_KEY`): Gemini's translated text read by ElevenLabs Flash v2.5. English and Hindi, **no Marathi**. Free plan: about 20,000 characters a month; then about $0.04 per 1,000 characters.
    - **Sarvam** (paid, needs `WXT_SARVAM_API_KEY`): read by Sarvam Bulbul v3. 11 Indian languages including Marathi, plus Indian English. ₹100 free credit on signup; then ₹3 per 1,000 characters.
 
    The paid engines add one network hop (text → voice service → audio), so expect a little more delay; the log shows exactly how much. The engine is fixed while translating; the voice can change **during a call** (Gemini reconnects with the new voice in about 0.6 s, so a sentence being spoken at that moment is cut off; the paid engines switch at the next sentence).
-6. **Pick the languages and start.**
-   - **You speak → they hear:** the language they hear, e.g. speak Marathi with `en`.
-   - **They speak → you hear:** turn on its switch and pick your language, e.g. `mr`. Then let the other device speak English: you hear only Marathi (their own voice is muted), and the popup shows both captions.
+7. **Pick the languages and start.**
+   - **You speak → they hear:** the language they hear, e.g. speak Marathi and pick English.
+   - **They speak → you hear:** turn on its switch and pick your language, e.g. Marathi. Then let the other device speak English: you hear only Marathi (their own voice is muted), and the side panel shows both captions.
 
    Press **Start translating**, talk, and **pause ≥ 1.2 s between sentences** (each pause starts a new lag measurement). While translating, only the voices can be changed; stop to change languages.
-7. **Read the lag.** The popup shows the median **start lag** (you start talking → translation starts) and the **tail** (you stop → translation finishes), plus playback stats (buffer size, stutters). Logs:
+8. **Read the lag.** The side panel shows the median **start lag** (you start talking → translation starts) and the **tail** (you stop → translation finishes), plus playback stats (buffer size, stutters). Logs:
    - the Meet tab's DevTools console, filtered by `MeetTranslate`: `start lag 2540 ms (utterance 1)`;
    - the offscreen console: `chrome://extensions` → MeetTranslate → *Inspect views: offscreen.html*.
-8. **Stop** in the popup puts your real mic back in Meet.
-9. **Download the conversation log** with the popup's *Download log (.txt)* button. It works on any tab, even after the Meet tab is closed. *Clear* empties it. For every sentence (a "turn") it shows:
+9. **Stop** in the side panel puts your real mic back in Meet.
+10. **Download the conversation log** with the side panel's *Download log (.txt)* button. It works on any tab, even after the Meet tab is closed. *Clear* empties it. For every sentence (a "turn") it shows:
    - when you started and stopped speaking, and what you said;
    - when the translation started and stopped going into Meet, and the English text;
    - the delay: how long after you *started* the translation began, and how long after you *stopped* it finished;
@@ -172,6 +224,10 @@ The paid voices add about 0.7–1 s, the trip from Gemini's text to the voice se
 
 ## Known limits
 
+- **Side panel + tab capture is untested in real Chrome.** Chrome's docs don't say whether a side panel may call `tabCapture.getMediaStreamId`; it needs the extension to have been invoked on the Meet tab (clicking the icon does that). If Start fails with a capture error, click the icon on the Meet tab and press Start again.
+- **The manifest `key`** (fixed id for unpacked installs) has to come out of a Chrome Web Store upload; the store assigns its own id, which then needs its own OAuth client. That's step 4.
+- **Minutes reset at midnight UTC**, not local midnight.
+
 - **Incoming playback device:** the call (and its translation) plays through the system's default output, not the speaker picked in Meet's settings.
 - **Incoming on two Meet tabs:** Chrome captures one tab at a time per extension; translate one meeting at a time.
 
@@ -182,7 +238,7 @@ The paid voices add about 0.7–1 s, the trip from Gemini's text to the voice se
   - Mic audio from the gap (up to 3 s) is buffered and sent once it's back.
   - A forced drop in `pnpm e2e` (`DROP_AT=20`) reconnected in 1.2 s.
   - The sentence in progress at the moment of the drop can lose its first half.
-  - Reconnects appear in the popup and as ⚠ lines in the log.
+  - Reconnects appear in the side panel and as ⚠ lines in the log.
   - In the offscreen console, `__mtDebug.dropSession()` / `__mtDebug.dropIncoming()` simulate a drop.
 - **No echo guard:** headphones are required. With speakers, your mic hears the others' translation and translates it back to them.
 - **Device label:** Meet sees the mic as "MediaStreamAudioDestinationNode".

@@ -1,7 +1,7 @@
 /**
  * Messages between the extension's pieces.
  *
- *   popup ──tabs.sendMessage──► bridge (isolated content script)
+ *   side panel ──tabs.sendMessage──► bridge (isolated content script)
  *   bridge ──runtime.sendMessage──► background (creates the offscreen doc)
  *   bridge ◄══ Port "call" ══► offscreen (both translators)
  *   bridge ◄──window.postMessage──► page script (MAIN world, owns Meet's mic)
@@ -14,7 +14,7 @@ export const PORT_CALL = 'call';
 /** Tag on window.postMessage traffic so we ignore Meet's own messages. */
 export const PAGE_TAG = '__meetTranslate';
 
-// popup → bridge
+// side panel → bridge
 export type PopupRequest =
   | { type: 'status' }
   | ({ type: 'start' } & StartConfig)
@@ -76,7 +76,7 @@ export interface BridgeState {
   error: string | null;
   /** Non-fatal problem, e.g. the paid voice service failed once. */
   notice: string | null;
-  errorCode: 'mic-permission' | null;
+  errorCode: ErrorCode | null;
   lastCaption: { heard: string; said: string };
 }
 
@@ -91,8 +91,21 @@ export interface PlaybackStats {
   deliveryMs: number;
 }
 
-// bridge → background
-export type BackgroundRequest = { type: 'ensure-offscreen' };
+// bridge / offscreen / side panel → background
+export type BackgroundRequest =
+  | { type: 'ensure-offscreen' }
+  /** A Gemini token for one direction, from our backend (offscreen can't sign in itself). */
+  | { type: 'live-token'; dir: Direction; target: string; voice: string }
+  /** Stop charging minutes for a direction. */
+  | { type: 'end-session'; dir: Direction }
+  /** Who is signed in, and today's minutes. `interactive` shows Google's sign-in window. */
+  | { type: 'account'; interactive?: boolean }
+  | { type: 'sign-out' };
+
+export type ErrorCode = 'mic-permission' | 'signed-out' | 'limit';
+export type BackendReply<T> = ({ ok: true } & T) | { ok: false; error: string; code: ErrorCode | null };
+export type LiveTokenReply = BackendReply<{ token: string; expiresAt: number }>;
+export type AccountReply = BackendReply<{ email: string; usedMinutes: number; limitMinutes: number }>;
 
 /** Conversation log, kept in chrome.storage.local under LOG_KEY. */
 export const LOG_KEY = 'conversationLog';
@@ -122,7 +135,7 @@ export type FromOffscreen =
   | { type: 'voice-changed'; voice: string; ms: number; dir?: Direction }
   /** Something went wrong but translation goes on. */
   | { type: 'notice'; text: string }
-  | { type: 'error'; message: string; code?: 'mic-permission' }
+  | { type: 'error'; message: string; code?: ErrorCode | null }
   | { type: 'closed'; reason: string };
 
 // bridge ⇄ page script
