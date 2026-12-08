@@ -60,7 +60,7 @@ The Gemini API key lives only on the **backend** (`backend/`, Next.js). The exte
 ### Backend, sign-in and minutes (step 3)
 
 ```
- side panel ── "Sign in with Google" ──► chrome.identity.getAuthToken ──► Google access token (cached by Chrome)
+ side panel ── "Sign in with Google" ──► chrome.identity.launchWebAuthFlow ──► Google access token (kept until it expires)
 
  offscreen (translator) ── live-token {dir, target, voice} ──► background ── Bearer <Google token> ──► backend /api/session
                                                                                                         │ 1. tokeninfo: issued to OUR client id?
@@ -75,7 +75,7 @@ The Gemini API key lives only on the **backend** (`backend/`, Next.js). The exte
 - **Reconnects use up a token:** Google's docs say resuming a session doesn't count as a use, but measured (`spikes/token-spike.mjs`) it does: a single-use token can't reconnect. So each token allows 10 connections and lasts one **time slot** (up to 30 min).
 - **Minutes per day:** a slot is a row in `leases` (Postgres; Neon in production). Usage today = the sum of slot lengths, cut short when you stop, change voice or renew. Each direction counts separately. At the limit (`DAILY_MINUTES`, default 60, UTC day) the backend refuses new slots and the side panel says why. Starting a slot locks the user's row, so two directions starting at once can't both slip past the limit.
 - **Renewal:** a minute before a slot ends, the translator fetches a new token and hands over to a new connection the same way as on `goAway` (the old one keeps translating meanwhile; measured: no gap).
-- **Sign-in:** `chrome.identity.getAuthToken` with the `userinfo.email` scope. The backend asks Google's `tokeninfo` who the token belongs to and **rejects tokens issued to any other OAuth client**, otherwise any Google token from any app would work. The background service worker does all of this: offscreen pages can't use `chrome.identity`.
+- **Sign-in:** `chrome.identity.launchWebAuthFlow` opens Google's sign-in page for a *Web application* OAuth client whose redirect URI is the extension's `https://<id>.chromiumapp.org/` address, and returns an access token with the `userinfo.email` scope. The token is kept in `storage.session` until it expires, then renewed silently (`prompt=none`). `getAuthToken` was the first try, but it only works when the Chrome profile itself is signed in to Google. Otherwise Chrome falls back to a web page that Google rejects for *Chrome extension* clients (`Error 400: invalid_request`). The backend asks Google's `tokeninfo` who the token belongs to and **rejects tokens issued to any other OAuth client**, otherwise any Google token from any app would work. The background service worker does all of this: offscreen pages can't use `chrome.identity`.
 - **Dev sign-in:** a test can't sign in to Google, so a non-production backend also accepts `Bearer dev.<DEV_AUTH_SECRET>` (extension: `WXT_DEV_AUTH_SECRET`).
 
 | Endpoint | Does |
@@ -101,7 +101,7 @@ pnpm smoke                   # optional: 13 checks against the running server, i
 
 **2. Google sign-in** (once). Without it, use the dev sign-in from step 3 below.
 1. [Google Cloud Console](https://console.cloud.google.com/) → create or pick a project → **Google Auth Platform** → set up the consent screen (External, testing; add yourself as a test user).
-2. **Clients → Create client → Chrome Extension**, Item ID `laecdfeocaebndjngbjnbgpdhgbmkiic`. The manifest's `key` pins unpacked installs to that id.
+2. **Clients → Create client → Web application**, authorised redirect URI `https://laecdfeocaebndjngbjnbgpdhgbmkiic.chromiumapp.org/`. The manifest's `key` pins unpacked installs to that id. No client secret is needed (the extension uses the implicit token flow).
 3. Put the client id in both `backend/.env.local` (`GOOGLE_CLIENT_ID`) and `extension/.env.local` (`WXT_GOOGLE_CLIENT_ID`).
 
 **3. Extension:**

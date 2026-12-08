@@ -9,7 +9,7 @@ export interface User {
 }
 
 /**
- * Who is calling? The extension signs in with chrome.identity.getAuthToken,
+ * Who is calling? The extension signs in with chrome.identity.launchWebAuthFlow,
  * which gives a Google *access token*, and sends it as a Bearer token.
  *
  * Checking it: Google's tokeninfo endpoint says which OAuth client the token

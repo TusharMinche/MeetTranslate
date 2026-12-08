@@ -10,7 +10,6 @@ function localEnv(name: string): string | undefined {
 }
 
 const backend = localEnv('WXT_BACKEND_URL') || 'http://localhost:3000';
-const googleClientId = localEnv('WXT_GOOGLE_CLIENT_ID') || 'SET-WXT_GOOGLE_CLIENT_ID.apps.googleusercontent.com';
 
 // WXT turns the files in src/entrypoints/ into manifest entries, so the
 // manifest below only holds what can't be inferred from those files.
@@ -28,12 +27,9 @@ export default defineConfig({
     //   MV3 service worker cannot.
     // storage: the conversation log (chrome.storage.local, stays on this computer).
     // tabCapture: hear the Meet tab's audio to translate the others for me.
-    // identity: Google sign-in for our backend (chrome.identity.getAuthToken).
+    // identity: Google sign-in for our backend (chrome.identity.launchWebAuthFlow).
     // sidePanel: the UI stays open beside the call.
     permissions: ['offscreen', 'storage', 'tabCapture', 'identity', 'sidePanel'],
-    // Full scope URL (Chrome's getAuthToken docs use these; the backend's
-    // tokeninfo check gets the user id and verified email from it).
-    oauth2: { client_id: googleClientId, scopes: ['https://www.googleapis.com/auth/userinfo.email'] },
     host_permissions: [
       // Our backend: Gemini tokens and minutes.
       `${new URL(backend).origin}/*`,
