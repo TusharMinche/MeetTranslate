@@ -31,7 +31,9 @@ export default defineConfig({
     // identity: Google sign-in for our backend (chrome.identity.getAuthToken).
     // sidePanel: the UI stays open beside the call.
     permissions: ['offscreen', 'storage', 'tabCapture', 'identity', 'sidePanel'],
-    oauth2: { client_id: googleClientId, scopes: ['openid', 'email'] },
+    // Full scope URL (Chrome's getAuthToken docs use these; the backend's
+    // tokeninfo check gets the user id and verified email from it).
+    oauth2: { client_id: googleClientId, scopes: ['https://www.googleapis.com/auth/userinfo.email'] },
     host_permissions: [
       // Our backend: Gemini tokens and minutes.
       `${new URL(backend).origin}/*`,
