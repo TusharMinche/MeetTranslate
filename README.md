@@ -84,6 +84,18 @@ The Gemini API key lives only on the **backend** (`backend/`, Next.js). The exte
 | `POST /api/session/end {dir}` | Ends the slot when you stop. |
 | `GET /api/me` | Email and today's minutes, for the side panel. |
 
+## Install (no build needed)
+
+1. Download **[MeetTranslate-extension.zip](https://github.com/TusharMinche/MeetTranslate/releases/latest/download/MeetTranslate-extension.zip)** from the [latest release](https://github.com/TusharMinche/MeetTranslate/releases/latest) and unzip it. Keep the `MeetTranslate` folder somewhere permanent: Chrome loads the extension from it every time.
+2. Open `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked** and pick the unzipped `MeetTranslate` folder.
+3. Pin the MeetTranslate icon, join a Google Meet call, click the icon to open the side panel and **Sign in with Google**.
+
+Notes:
+- It talks to the deployed backend (`https://meettranslate-backend.vercel.app`), so nothing else needs to run.
+- The Google sign-in is in testing mode: only accounts added as test users (Google Auth Platform → Audience) can sign in.
+- The release build has the free Gemini voice only; the paid ElevenLabs/Sarvam voices need a local build with their keys (see Setup).
+- To update: download the new zip, replace the folder's contents, and click the reload icon on the extension in `chrome://extensions`.
+
 ## Setup
 
 **1. Backend** (Node 22+, Postgres):
