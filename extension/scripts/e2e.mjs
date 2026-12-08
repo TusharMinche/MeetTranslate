@@ -15,8 +15,9 @@
  * test can't do, so the capture itself is faked). OUTGOING=0 tests incoming only.
  *
  * Step 3: Gemini tokens come from the backend. Run it (cd backend && pnpm dev) and build the
- * extension with the backend's dev sign-in, since a test can't sign in to Google:
- *   WXT_DEV_AUTH_SECRET=<backend DEV_AUTH_SECRET> pnpm build
+ * extension against it with the backend's dev sign-in, since a test can't sign in to Google
+ * (the deployed backend refuses dev sign-in):
+ *   WXT_BACKEND_URL=http://localhost:3000 WXT_DEV_AUTH_SECRET=<backend DEV_AUTH_SECRET> pnpm build
  *
  * Usage: pnpm build && CHROME_PATH="/path/to/Google Chrome for Testing" pnpm e2e [target] [voice|-] [chunkMs]
  *   voice "-" (default) = the engine's default voice; ENGINE=elevenlabs|sarvam picks a paid voice. Writes, to .output/e2e/:

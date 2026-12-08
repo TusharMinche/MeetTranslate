@@ -9,7 +9,7 @@ function localEnv(name: string): string | undefined {
   return readFileSync(file, 'utf8').match(new RegExp(`^${name}=(.*)$`, 'm'))?.[1]?.trim() || undefined;
 }
 
-const backend = localEnv('WXT_BACKEND_URL') || 'http://localhost:3000';
+const backend = localEnv('WXT_BACKEND_URL') || 'https://meettranslate-backend.vercel.app';
 
 // WXT turns the files in src/entrypoints/ into manifest entries, so the
 // manifest below only holds what can't be inferred from those files.

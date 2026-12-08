@@ -99,6 +99,8 @@ pnpm smoke                   # optional: 13 checks against the running server, i
 
 `DATABASE_URL`: a Neon project (Neon console → Connect → **pooled** connection string), or any local Postgres.
 
+**Deployed:** the backend runs on Vercel at `https://meettranslate-backend.vercel.app` (project root directory `backend`; every push to `main` redeploys). Production env vars: `GEMINI_API_KEY`, `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `DAILY_MINUTES`, all marked sensitive. `DEV_AUTH_SECRET` is deliberately not set there, and the code ignores it in production anyway. The extension uses the deployed backend unless `WXT_BACKEND_URL` says otherwise.
+
 **2. Google sign-in** (once). Without it, use the dev sign-in from step 3 below.
 1. [Google Cloud Console](https://console.cloud.google.com/) → create or pick a project → **Google Auth Platform** → set up the consent screen (External, testing; add yourself as a test user).
 2. **Clients → Create client → Web application**, authorised redirect URI `https://laecdfeocaebndjngbjnbgpdhgbmkiic.chromiumapp.org/`. The manifest's `key` pins unpacked installs to that id. No client secret is needed (the extension uses the implicit token flow).
@@ -109,7 +111,7 @@ pnpm smoke                   # optional: 13 checks against the running server, i
 ```bash
 cd extension
 pnpm install
-cp .env.example .env.local   # WXT_BACKEND_URL, WXT_GOOGLE_CLIENT_ID
+cp .env.example .env.local   # WXT_GOOGLE_CLIENT_ID (+ WXT_BACKEND_URL for a local backend)
                              # or, before step 2: WXT_DEV_AUTH_SECRET = the backend's DEV_AUTH_SECRET
                              # optional, dev only: WXT_ELEVENLABS_API_KEY, WXT_SARVAM_API_KEY
 pnpm build                   # output: extension/.output/chrome-mv3

@@ -18,7 +18,7 @@ import type { AccountReply, BackendReply, Direction, ErrorCode, LiveTokenReply }
  * WXT_DEV_AUTH_SECRET (dev builds only, for tests without a Google account)
  * replaces it with "dev.<secret>", which only a non-production backend accepts.
  */
-export const BACKEND_URL = (import.meta.env.WXT_BACKEND_URL as string | undefined) || 'http://localhost:3000';
+export const BACKEND_URL = (import.meta.env.WXT_BACKEND_URL as string | undefined) || 'https://meettranslate-backend.vercel.app';
 const DEV_SECRET = import.meta.env.WXT_DEV_AUTH_SECRET as string | undefined;
 
 const CLIENT_ID = import.meta.env.WXT_GOOGLE_CLIENT_ID as string | undefined;
