@@ -10,7 +10,8 @@ export default defineConfig({
     // offscreen: a hidden extension page that can use audio APIs, which the
     // MV3 service worker cannot.
     // storage: the conversation log (chrome.storage.local, stays on this computer).
-    permissions: ['offscreen', 'storage'],
+    // tabCapture: hear the Meet tab's audio to translate the others for me.
+    permissions: ['offscreen', 'storage', 'tabCapture'],
     // The paid voice engines (optional, for comparing voices). Host
     // permission lets the offscreen page call them without CORS trouble.
     host_permissions: ['https://api.elevenlabs.io/*', 'wss://api.elevenlabs.io/*', 'https://api.sarvam.ai/*', 'wss://api.sarvam.ai/*'],

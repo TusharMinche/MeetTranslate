@@ -10,6 +10,10 @@
  *  4. Starts translation, then reports lag, captions and whether the stream
  *     Meet receives is audible before (passthrough) and after (translation).
  *
+ * Step 2 (incoming): INCOMING=<my language> also translates "the others": the offscreen page's
+ * tab capture gets the same recording (chrome.tabCapture needs a click on the extension, which a
+ * test can't do, so the capture itself is faked). OUTGOING=0 tests incoming only.
+ *
  * Usage: pnpm build && CHROME_PATH="/path/to/Google Chrome for Testing" pnpm e2e [target] [voice|-] [chunkMs]
  *   voice "-" (default) = the engine's default voice; ENGINE=elevenlabs|sarvam picks a paid voice. Writes, to .output/e2e/:
  *   model-<tag>.wav (what the model returned) and meet-<tag>.webm (what Meet would send).
@@ -28,7 +32,9 @@ const voice = !process.argv[3] || process.argv[3] === '-' ? DEFAULT_VOICES[engin
 const chunkMs = Number(process.argv[4] ?? 100);
 const RUN_S = Number(process.env.RUN_S ?? 70);
 const instruction = process.env.INSTRUCTION ?? '';
-const tag = `${target}-${engine === 'gemini' ? '' : `${engine}-`}${voice}-${chunkMs}ms${instruction ? '-instr' : ''}${process.env.SPEECH === 'short' ? '-short' : ''}`;
+const incomingLang = process.env.INCOMING ?? '';
+const outgoing = process.env.OUTGOING !== '0';
+const tag = `${outgoing ? '' : 'noout-'}${incomingLang ? `in_${incomingLang}-` : ''}${target}-${engine === 'gemini' ? '' : `${engine}-`}${voice}-${chunkMs}ms${instruction ? '-instr' : ''}${process.env.SPEECH === 'short' ? '-short' : ''}`;
 const chromePath = process.env.CHROME_PATH;
 if (!chromePath) throw new Error('Set CHROME_PATH to a Chrome for Testing binary.');
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -127,7 +133,10 @@ try {
   const loud = (xs) => xs.filter((x) => x > 0.01).length;
   const before = await page.evaluate(() => window.__levels.splice(0));
   await page.evaluate(() => window.__rec.start(1000));
-  console.log(`start (${tag}) →`, (await send({ type: 'start', target, engine, voice, chunkMs, instruction })).status);
+  console.log(`start (${tag}) →`, (await send({
+    type: 'start', outgoing, target, engine, voice, chunkMs, instruction,
+    ...(incomingLang && { incoming: { streamId: 'e2e-fake', target: incomingLang, voice: process.env.IN_VOICE ?? 'achird' } }),
+  })).status);
   // DROP_AT=<s> kills the Gemini connection at that point to test reconnecting.
   const dropAt = Number(process.env.DROP_AT ?? 0);
   for (let i = 1; i <= RUN_S / 10; i++) {
@@ -139,17 +148,20 @@ try {
       await send({ type: 'set-voice', voice: to });
     }
     if (dropAt && i * 10 === dropAt) {
-      console.log(`t+${dropAt}s: dropping the Gemini connection`);
-      await off.evaluate(() => __mtDebug.dropSession());
+      console.log(`t+${dropAt}s: dropping the Gemini connection(s)`);
+      await off.evaluate(() => { __mtDebug.dropSession(); __mtDebug.dropIncoming(); });
     }
     const s = await send({ type: 'status' });
-    console.log(`t+${i * 10}s`, s.status, 'start', JSON.stringify(s.timings.start), 'tail', JSON.stringify(s.timings.tail), s.error ?? '', s.notice ?? '');
+    console.log(`t+${i * 10}s`, s.status,
+      outgoing ? `out start ${JSON.stringify(s.timings.start)} tail ${JSON.stringify(s.timings.tail)}` : '',
+      s.incoming ? `in(${s.incoming.status}) start ${JSON.stringify(s.incoming.timings.start)} tail ${JSON.stringify(s.incoming.timings.tail)}` : '',
+      s.error ?? '', s.notice ?? '');
   }
   const s = await send({ type: 'status' });
   const after = await page.evaluate(() => window.__levels.splice(0));
 
   // Model pacing: within a burst of output, does audio arrive faster than it plays?
-  const { arrivals, pcm } = await off.evaluate(() => ({ arrivals: __mtDebug.arrivals, pcm: __mtDebug.pcm }));
+  const { arrivals, pcm, inPcm, ducks } = await off.evaluate(() => ({ arrivals: __mtDebug.out.arrivals, pcm: __mtDebug.out.pcm, inPcm: __mtDebug.in.pcm, ducks: __mtDebug.ducks }));
   let bursts = 0, behindEvents = 0, worstBehind = 0;
   for (let i = 0, burstT = 0, audio = 0; i < arrivals.length; i++) {
     const a = arrivals[i];
@@ -160,12 +172,17 @@ try {
     audio += a.ms;
   }
   const chunkMsList = arrivals.map((a) => a.ms).sort((x, y) => x - y);
-  const pcmBuf = Buffer.concat(pcm.map((b) => Buffer.from(b, 'base64')));
-  const hdr = Buffer.alloc(44);
-  hdr.write('RIFF', 0); hdr.writeUInt32LE(36 + pcmBuf.length, 4); hdr.write('WAVE', 8); hdr.write('fmt ', 12);
-  hdr.writeUInt32LE(16, 16); hdr.writeUInt16LE(1, 20); hdr.writeUInt16LE(1, 22); hdr.writeUInt32LE(24000, 24);
-  hdr.writeUInt32LE(48000, 28); hdr.writeUInt16LE(2, 32); hdr.writeUInt16LE(16, 34); hdr.write('data', 36); hdr.writeUInt32LE(pcmBuf.length, 40);
-  writeFileSync(`${root}.output/e2e/model-${tag}.wav`, Buffer.concat([hdr, pcmBuf]));
+  const wav = (chunks) => {
+    const pcmBuf = Buffer.concat(chunks.map((b) => Buffer.from(b, 'base64')));
+    const hdr = Buffer.alloc(44);
+    hdr.write('RIFF', 0); hdr.writeUInt32LE(36 + pcmBuf.length, 4); hdr.write('WAVE', 8); hdr.write('fmt ', 12);
+    hdr.writeUInt32LE(16, 16); hdr.writeUInt16LE(1, 20); hdr.writeUInt16LE(1, 22); hdr.writeUInt32LE(24000, 24);
+    hdr.writeUInt32LE(48000, 28); hdr.writeUInt16LE(2, 32); hdr.writeUInt16LE(16, 34); hdr.write('data', 36); hdr.writeUInt32LE(pcmBuf.length, 40);
+    return Buffer.concat([hdr, pcmBuf]);
+  };
+  if (pcm.length) writeFileSync(`${root}.output/e2e/model-${tag}.wav`, wav(pcm));
+  // What I'd hear: the others translated into my language.
+  if (inPcm.length) writeFileSync(`${root}.output/e2e/incoming-${tag}.wav`, wav(inPcm));
   const webm = await page.evaluate(async () => {
     window.__rec.stop();
     await new Promise((r) => setTimeout(r, 500));
@@ -186,6 +203,14 @@ try {
     modelPacing: { chunks: arrivals.length, bursts, chunkMsMedian: chunkMsList[chunkMsList.length >> 1], chunksArrivingAfterPlaybackWouldEnd: behindEvents, worstLateMs: Math.round(worstBehind) },
     heard: s.lastCaption.heard.slice(-160),
     said: s.lastCaption.said.slice(-160),
+    incoming: s.incoming && {
+      startLagMs: { median: med(s.incoming.timings.start), all: s.incoming.timings.start },
+      tailMs: { median: med(s.incoming.timings.tail), all: s.incoming.timings.tail },
+      heard: s.incoming.lastCaption.heard.slice(-160),
+      said: s.incoming.lastCaption.said.slice(-160),
+      reconnects: s.incoming.reconnects,
+      originalTurnedDown: `${ducks.down}× down, ${ducks.up}× back up`,
+    },
     error: s.error,
   }, null, 1));
   if (process.env.POPUP_SHOT) {
@@ -194,7 +219,6 @@ try {
     await pop.setViewport({ width: 324, height: 520 });
     await pop.goto(new URL('/popup.html', sw.url()).href);
     await pop.evaluate(() => { document.getElementById('main').hidden = false; document.getElementById('no-meet').hidden = true; });
-    await pop.click('.switch');
     await pop.screenshot({ path: `${root}.output/e2e/popup.png` });
   }
   await send({ type: 'stop' });

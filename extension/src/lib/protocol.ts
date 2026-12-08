@@ -3,27 +3,66 @@
  *
  *   popup ──tabs.sendMessage──► bridge (isolated content script)
  *   bridge ──runtime.sendMessage──► background (creates the offscreen doc)
- *   bridge ◄══ Port "outgoing" ══► offscreen (mic → Gemini → audio)
+ *   bridge ◄══ Port "call" ══► offscreen (both translators)
  *   bridge ◄──window.postMessage──► page script (MAIN world, owns Meet's mic)
  */
 
 import type { VoiceEngine } from './config';
 import type { Turn } from './turn-tracker';
 
-export const PORT_OUTGOING = 'outgoing';
+export const PORT_CALL = 'call';
 /** Tag on window.postMessage traffic so we ignore Meet's own messages. */
 export const PAGE_TAG = '__meetTranslate';
 
 // popup → bridge
 export type PopupRequest =
   | { type: 'status' }
-  | { type: 'start'; target: string; engine: VoiceEngine; voice: string; chunkMs?: number; instruction?: string }
+  | ({ type: 'start' } & StartConfig)
   | { type: 'stop' }
   /** Change the voice mid-call (same engine). */
-  | { type: 'set-voice'; voice: string };
+  | { type: 'set-voice'; voice: string; dir?: Direction };
+
+/** 'out': my voice → the others. 'in': the others (Meet's tab audio) → me. */
+export type Direction = 'out' | 'in';
+
+export interface StartConfig {
+  /** Translate my voice for the others. Default true. */
+  outgoing?: boolean;
+  /** Language the others hear, and who speaks it. */
+  target: string;
+  engine: VoiceEngine;
+  voice: string;
+  /** Translate the others for me: Meet's tab audio, captured via chrome.tabCapture. */
+  incoming?: IncomingConfig;
+  chunkMs?: number;
+  instruction?: string;
+}
+
+export interface IncomingConfig {
+  /** From chrome.tabCapture.getMediaStreamId; valid for a few seconds, single use. */
+  streamId: string;
+  /** My language. */
+  target: string;
+  /** Gemini preset voice. */
+  voice: string;
+}
+
+/** The incoming side's live state. */
+export interface IncomingState {
+  status: 'starting' | 'translating' | 'reconnecting';
+  target: string;
+  voice: string;
+  reconnects: number;
+  timings: { start: number[]; tail: number[] };
+  lastCaption: { heard: string; said: string };
+}
 
 export interface BridgeState {
   status: 'idle' | 'starting' | 'translating' | 'reconnecting' | 'error';
+  /** Whether my voice is being translated (false = incoming only). */
+  outgoing: boolean;
+  /** null when incoming translation is off. */
+  incoming: IncomingState | null;
   /** Successful reconnects this session. */
   reconnects: number;
   target: string | null;
@@ -58,27 +97,29 @@ export type BackgroundRequest = { type: 'ensure-offscreen' };
 /** Conversation log, kept in chrome.storage.local under LOG_KEY. */
 export const LOG_KEY = 'conversationLog';
 export type LogEntry =
-  | { kind: 'session'; at: number; target: string; engine?: VoiceEngine; voice: string }
-  | ({ kind: 'turn' } & Turn)
+  | { kind: 'session'; at: number; target: string; engine?: VoiceEngine; voice: string; outgoing?: boolean; incoming?: { target: string; voice: string } }
+  /** dir 'in' = the others speaking, translated for me. Absent = outgoing. */
+  | ({ kind: 'turn'; dir?: Direction } & Turn)
   | { kind: 'event'; at: number; text: string };
 
 // bridge ⇄ offscreen over the port
 export type ToOffscreen =
-  | { type: 'start'; target: string; engine: VoiceEngine; voice: string; chunkMs?: number; instruction?: string }
+  | ({ type: 'start' } & StartConfig)
   /** Audible translation played into Meet from `start` to `end` (wall ms). */
   | { type: 'played'; turnId: number; start: number; end: number }
   /** Finish the open turn, send it, then disconnect. */
   | { type: 'stop' }
-  | { type: 'set-voice'; voice: string };
+  | { type: 'set-voice'; voice: string; dir?: Direction };
+/** `dir` absent = outgoing. */
 export type FromOffscreen =
-  | { type: 'ready' }
+  | { type: 'ready'; dir?: Direction }
   /** base64 PCM16 @ 24 kHz; sentAt = Date.now(); turnId = owning turn, null if silent. */
   | { type: 'audio'; data: string; sentAt: number; turnId: number | null }
-  | { type: 'turn'; turn: Turn }
-  | { type: 'caption'; heard?: string; said?: string }
-  | { type: 'reconnecting'; attempt: number; reason: string }
-  | { type: 'reconnected'; ms: number; reason: string; resumed: boolean }
-  | { type: 'voice-changed'; voice: string; ms: number }
+  | { type: 'turn'; turn: Turn; dir?: Direction }
+  | { type: 'caption'; heard?: string; said?: string; dir?: Direction }
+  | { type: 'reconnecting'; attempt: number; reason: string; dir?: Direction }
+  | { type: 'reconnected'; ms: number; reason: string; resumed: boolean; dir?: Direction }
+  | { type: 'voice-changed'; voice: string; ms: number; dir?: Direction }
   /** Something went wrong but translation goes on. */
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string; code?: 'mic-permission' }

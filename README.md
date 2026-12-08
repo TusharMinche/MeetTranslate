@@ -2,9 +2,15 @@
 
 Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-translates Google Meet calls with Google's `gemini-4-live-translate`. Decisions and build order: [BRIEF.md](BRIEF.md).
 
-**Status: step 1 (outgoing).** You speak, the other person hears the translation instead of your voice.
+**Status: step 2 (both directions).**
+- **You speak → they hear** (step 1): the others hear your speech translated, instead of your voice.
+- **They speak → you hear** (step 2): you hear the others translated into your language, with their own voice turned down underneath, plus live captions.
 
-## How step 1 works
+Each direction has its own switch, language and voice in the popup.
+
+## How it works
+
+### You speak → they hear (outgoing)
 
 ```
  Meet tab (MAIN world)                         extension
@@ -21,7 +27,8 @@ Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-transl
 |---|---|---|
 | Page script (MAIN world, `document_start`) | `extension/src/entrypoints/meet-page.content.ts` | Patches `getUserMedia` before Meet's code runs, so Meet's "mic" is a Web Audio stream we control. With translation off it passes the real mic through. |
 | Bridge (isolated content script) | `extension/src/entrypoints/meet-bridge.content.ts` | MAIN-world code can't use extension APIs. The bridge relays between the page and the extension and owns the session's lifetime (one Port per translation). |
-| Offscreen document | `extension/src/entrypoints/offscreen/main.ts` | MV3 service workers have no Web Audio or `getUserMedia` and get stopped when idle. The offscreen page captures the mic, runs the Gemini session and measures lag. |
+| Offscreen document | `extension/src/entrypoints/offscreen/` | MV3 service workers have no Web Audio or `getUserMedia` and get stopped when idle. The offscreen page runs both translators (`outgoing.ts`, `incoming.ts`) and measures lag. |
+| Gemini session | `extension/src/lib/live-session.ts` | One self-healing Live translate connection (reconnect, resume, buffering), shared by both directions. |
 | Background | `extension/src/entrypoints/background.ts` | Only creates the offscreen document (only one is allowed per extension). |
 | Mic permission page | `extension/src/entrypoints/mic-permission/` | Offscreen pages can't show a permission prompt, so you grant mic access once on a visible page of the same origin. |
 | Popup | `extension/src/entrypoints/popup/` | Start/Stop, target language, voice engine and voice, live captions, delay, log download. |
@@ -31,6 +38,21 @@ Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-transl
 - `DEFAULT_TARGET_LANGUAGE`: also editable in the popup as a BCP-47 code.
 - `VOICES`: the voices the popup offers per engine. The first is the default (Gemini: `achird`, male, chosen by ear). Any Gemini id from `GET /v1beta/voices?type=prebuilt` works (2,150 voices, including Indian English, Hindi and Marathi ones).
 - `CHUNK_MS`: the mic chunk size.
+
+### They speak → you hear (incoming)
+
+```
+ popup ── chrome.tabCapture.getMediaStreamId(Meet tab) ──► bridge ──► offscreen document
+                                                                       Meet tab audio ─┬─► AudioWorklet (16 kHz) ─► Gemini Live (target = my language)
+                                                                                       │                              │ 24 kHz PCM
+                                                                                       └─► original × 0.2–1 ──┬───────┴─► translation
+                                                                                                              └─► your speakers / headphones
+```
+
+- **Tab capture** needs a click on the extension, so the popup asks for a stream id when you press Start and hands it to the offscreen page (ids last a few seconds and work once).
+- **Capturing a tab mutes it** for you, so the offscreen page plays the call back itself. While the translation speaks, the original is turned down to 20% (`INCOMING_DUCK` in `config.ts`) and comes back up between sentences, like a TV interpreter.
+- **No loop:** Meet never plays your own voice back to you, so your outgoing translation isn't translated again.
+- **Incoming voices** are Gemini presets only. The paid voices (ElevenLabs, Sarvam) are outgoing only for now.
 
 ## Setup
 
@@ -50,7 +72,7 @@ You need **headphones**. Without them the mic hears the call audio, and there's 
 
 1. **Load the extension.** In Chrome go to `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked** and pick `extension/.output/chrome-mv3`. Pin the MeetTranslate icon.
 2. **Grant the extension mic access once.** Open `meet.new` (or any Meet tab), click the icon and press **Start translating**. The first time it shows *"no microphone permission"* and an **Allow microphone** button. Click it, allow in the tab that opens, close that tab.
-3. **Set up the listener.** Either:
+3. **Set up the other person.** Either:
    - **Second device (best):** join the same meeting from your phone or another laptop. That's the other person.
    - **Same laptop:** open a second Chrome profile *without* the extension (profile menu → Add), join the same meeting there and **mute its mic**. You'll hear "the other person's side" in your headphones from that profile's tab.
 4. **Reload the Meet tab in your main profile** if it was open before you loaded the extension. The page script must run before Meet's code. Join the call. The popup should say *"Meet's mic is routed through the extension"*.
@@ -60,7 +82,11 @@ You need **headphones**. Without them the mic hears the call audio, and there's 
    - **Sarvam** (paid, needs `WXT_SARVAM_API_KEY`): read by Sarvam Bulbul v3. 11 Indian languages including Marathi, plus Indian English. ₹100 free credit on signup; then ₹3 per 1,000 characters.
 
    The paid engines add one network hop (text → voice service → audio), so expect a little more delay; the log shows exactly how much. The engine is fixed while translating; the voice can change **during a call** (Gemini reconnects with the new voice in about 0.6 s, so a sentence being spoken at that moment is cut off; the paid engines switch at the next sentence).
-6. **Pick the target and start.** Speak Marathi or Hindi with target `en`, or speak English with target `hi` / `mr`. Press **Start translating**, talk, and **pause ≥ 1.2 s between sentences** (each pause starts a new lag measurement).
+6. **Pick the languages and start.**
+   - **You speak → they hear:** the language they hear, e.g. speak Marathi with `en`.
+   - **They speak → you hear:** turn on its switch and pick your language, e.g. `mr`. Then let the other device speak English: you hear Marathi, with their voice quietly underneath, and the popup shows both captions.
+
+   Press **Start translating**, talk, and **pause ≥ 1.2 s between sentences** (each pause starts a new lag measurement). While translating, only the voices can be changed; stop to change languages.
 7. **Read the lag.** The popup shows the median **start lag** (you start talking → translation starts) and the **tail** (you stop → translation finishes), plus playback stats (buffer size, stutters). Logs:
    - the Meet tab's DevTools console, filtered by `MeetTranslate`: `start lag 2540 ms (utterance 1)`;
    - the offscreen console: `chrome://extensions` → MeetTranslate → *Inspect views: offscreen.html*.
@@ -105,6 +131,15 @@ CHROME_PATH="$HOME/.cache/puppeteer/chrome/<version>/chrome-mac-arm64/Google Chr
 
 It needs Chrome for Testing because branded Chrome ignores `--load-extension`. Install it with `npx @puppeteer/browsers install chrome@stable`.
 
+**Incoming:** `INCOMING=mr` also translates "the others" into Marathi (`OUTGOING=0` for incoming only). A test can't click the extension, so the tab capture itself is faked: the offscreen page gets the same recording as its "Meet tab audio". It saves `incoming-*.wav` (what you'd hear) and reports how often the original was turned down. The real `chrome.tabCapture` step is only exercised in Chrome.
+
+Measured 2026-12-08, same 2.5 s English sentence, both directions running at once with a forced drop at 20 s:
+
+| Direction | Starts after | Ends after | Drop recovery |
+|---|---|---|---|
+| You → them (English → Hindi) | 3.1 s (2.8–3.3) | 4.9 s (4.6–5.0) | 0.8 s, resumed |
+| Them → you (English → Marathi) | 3.4 s (3.1–4.8) | 4.4 s (3.6–4.8) | 0.6 s, resumed |
+
 ## Measured latency (2026-12-05, `pnpm e2e`, English → Hindi, free tier)
 
 | Setup | Start lag median (range) | Tail median (range) |
@@ -135,7 +170,10 @@ What this shows:
 
 The paid voices add about 0.7–1 s, the trip from Gemini's text to the voice service and back. Paid-voice audio is paired with sentences by timing, so an occasional "finished after" figure in the log covers two sentences and reads too long (8–11 s).
 
-## Known limits of step 1
+## Known limits
+
+- **Incoming playback device:** the call (and its translation) plays through the system's default output, not the speaker picked in Meet's settings.
+- **Incoming on two Meet tabs:** Chrome captures one tab at a time per extension; translate one meeting at a time.
 
 - **Mic choice:** the offscreen document uses the system default mic, not the one picked in Meet's settings.
 - **Meet's mute:** muting in Meet silences the translated track, but the translator keeps running and using quota.
@@ -145,6 +183,6 @@ The paid voices add about 0.7–1 s, the trip from Gemini's text to the voice se
   - A forced drop in `pnpm e2e` (`DROP_AT=20`) reconnected in 1.2 s.
   - The sentence in progress at the moment of the drop can lose its first half.
   - Reconnects appear in the popup and as ⚠ lines in the log.
-  - In the offscreen console, `__mtDebug.dropSession()` simulates a drop.
-- **No echo guard:** headphones are required.
+  - In the offscreen console, `__mtDebug.dropSession()` / `__mtDebug.dropIncoming()` simulate a drop.
+- **No echo guard:** headphones are required. With speakers, your mic hears the others' translation and translates it back to them.
 - **Device label:** Meet sees the mic as "MediaStreamAudioDestinationNode".

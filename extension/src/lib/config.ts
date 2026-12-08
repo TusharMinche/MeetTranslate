@@ -7,6 +7,16 @@
  */
 export const DEFAULT_TARGET_LANGUAGE = 'en';
 
+/** My language: what the others' speech is translated into (incoming). */
+export const DEFAULT_MY_LANGUAGE = 'mr';
+
+/**
+ * Volume of the others' original voice while their translation speaks
+ * (0..1). Low enough to follow the translation, high enough to still hear
+ * tone and who's talking. Back to full between sentences.
+ */
+export const INCOMING_DUCK = 0.2;
+
 /**
  * Who speaks the translation into Meet.
  *  - gemini:     the translate model's own voice (one connection, free tier)

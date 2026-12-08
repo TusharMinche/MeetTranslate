@@ -1,14 +1,15 @@
-import type { VoiceEngine } from '@/lib/config';
 import type { Turn } from '@/lib/turn-tracker';
 import {
   LOG_KEY,
   PAGE_TAG,
-  PORT_OUTGOING,
+  PORT_CALL,
   type BridgeState,
+  type Direction,
   type FromOffscreen,
   type FromPage,
   type LogEntry,
   type PopupRequest,
+  type StartConfig,
   type ToOffscreen,
   type ToPage,
 } from '@/lib/protocol';
@@ -31,11 +32,14 @@ export default defineContentScript({
         stop();
         sendResponse(state);
       } else if (msg.type === 'set-voice') {
-        state.voice = msg.voice;
-        port?.postMessage({ type: 'set-voice', voice: msg.voice } satisfies ToOffscreen);
+        if (msg.dir === 'in') {
+          if (state.incoming) state.incoming.voice = msg.voice;
+        } else state.voice = msg.voice;
+        port?.postMessage({ type: 'set-voice', voice: msg.voice, dir: msg.dir } satisfies ToOffscreen);
         sendResponse(state);
       } else if (msg.type === 'start') {
-        start(msg.target, msg.engine ?? 'gemini', msg.voice, msg.chunkMs, msg.instruction).then(() => sendResponse(state));
+        const { type: _, ...cfg } = msg;
+        start(cfg).then(() => sendResponse(state));
         return true;
       }
     });
@@ -44,6 +48,8 @@ export default defineContentScript({
 
 const state: BridgeState = {
   status: 'idle',
+  outgoing: true,
+  incoming: null,
   target: null,
   micHooks: 0,
   reconnects: 0,
@@ -58,15 +64,39 @@ const state: BridgeState = {
 };
 let port: Browser.runtime.Port | null = null;
 
-async function start(target: string, engine: VoiceEngine, voice: string, chunkMs?: number, instruction?: string) {
+async function start(cfg: StartConfig) {
   stop();
-  Object.assign(state, { status: 'starting', target, engine, voice, error: null, notice: null, errorCode: null, playback: null, reconnects: 0 });
+  const { target, engine = 'gemini', voice, incoming } = cfg;
+  const outgoing = cfg.outgoing !== false;
+  outgoingStatus = 'starting';
+  Object.assign(state, {
+    status: 'starting',
+    outgoing,
+    target,
+    engine,
+    voice,
+    error: null,
+    notice: null,
+    errorCode: null,
+    playback: null,
+    reconnects: 0,
+  });
+  state.incoming = incoming
+    ? {
+        status: 'starting',
+        target: incoming.target,
+        voice: incoming.voice,
+        reconnects: 0,
+        timings: { start: [], tail: [] },
+        lastCaption: { heard: '', said: '' },
+      }
+    : null;
   state.timings = { start: [], tail: [] };
   state.lastCaption = { heard: '', said: '' };
   const res = await browser.runtime.sendMessage({ type: 'ensure-offscreen' });
   if (!res?.ok) return fail(`Could not start the audio engine: ${res?.error ?? 'no reply'}`);
 
-  const p = browser.runtime.connect({ name: PORT_OUTGOING });
+  const p = browser.runtime.connect({ name: PORT_CALL });
   port = p;
   p.onMessage.addListener(onOffscreenMessage);
   p.onDisconnect.addListener(() => {
@@ -76,8 +106,16 @@ async function start(target: string, engine: VoiceEngine, voice: string, chunkMs
     port = null;
     if (state.status !== 'idle' && state.status !== 'error') fail('Audio engine disconnected.');
   });
-  void appendLog({ kind: 'session', at: Date.now(), target, engine, voice });
-  p.postMessage({ type: 'start', target, engine, voice, chunkMs, instruction } satisfies ToOffscreen);
+  void appendLog({
+    kind: 'session',
+    at: Date.now(),
+    target,
+    engine,
+    voice,
+    outgoing,
+    ...(incoming && { incoming: { target: incoming.target, voice: incoming.voice } }),
+  });
+  p.postMessage({ type: 'start', ...cfg, engine, outgoing } satisfies ToOffscreen);
 }
 
 /** Serialised read-modify-write, so two quick turns can't overwrite each other. */
@@ -92,54 +130,82 @@ function appendLog(entry: LogEntry) {
   return logWrite;
 }
 
-function onTurn(turn: Turn) {
-  void appendLog({ kind: 'turn', ...turn });
+function onTurn(turn: Turn, dir: Direction) {
+  void appendLog({ kind: 'turn', ...turn, ...(dir === 'in' && { dir }) });
   if (turn.playStart === null || turn.playEnd === null) return; // no translation (e.g. same language)
-  state.timings.start.push(turn.playStart - turn.speechStart);
-  state.timings.tail.push(turn.playEnd - turn.speechEnd);
+  const timings = dir === 'in' ? state.incoming?.timings : state.timings;
+  if (!timings) return;
+  timings.start.push(turn.playStart - turn.speechStart);
+  timings.tail.push(turn.playEnd - turn.speechEnd);
   console.info(
-    `[MeetTranslate] turn ${state.timings.start.length}: start lag ${turn.playStart - turn.speechStart} ms, ` +
+    `[MeetTranslate] ${dir === 'in' ? 'incoming' : 'outgoing'} turn ${timings.start.length}: start lag ${turn.playStart - turn.speechStart} ms, ` +
       `tail ${turn.playEnd - turn.speechEnd} ms · "${turn.heard}" → "${turn.said}"`,
   );
 }
 
+let outgoingStatus: 'starting' | 'translating' | 'reconnecting' = 'starting';
+/** Overall status: the least settled of the directions that are on. */
+function overallStatus(): BridgeState['status'] {
+  const parts = [state.outgoing ? outgoingStatus : null, state.incoming?.status ?? null].filter((x) => x !== null);
+  if (parts.includes('reconnecting')) return 'reconnecting';
+  if (parts.includes('starting')) return 'starting';
+  return 'translating';
+}
+const who = (dir?: Direction) => (dir === 'in' ? 'Incoming translator' : 'Translator');
+
 function onOffscreenMessage(msg: FromOffscreen) {
   switch (msg.type) {
     case 'reconnecting':
-      state.status = 'reconnecting';
-      if (msg.attempt === 1) void appendLog({ kind: 'event', at: Date.now(), text: `Translator ${msg.reason}; reconnecting…` });
+      if (msg.dir === 'in' && state.incoming) state.incoming.status = 'reconnecting';
+      else outgoingStatus = 'reconnecting';
+      state.status = overallStatus();
+      if (msg.attempt === 1) void appendLog({ kind: 'event', at: Date.now(), text: `${who(msg.dir)} ${msg.reason}; reconnecting…` });
       break;
     case 'reconnected':
-      state.status = 'translating';
-      state.reconnects++;
+      if (msg.dir === 'in' && state.incoming) {
+        state.incoming.status = 'translating';
+        state.incoming.reconnects++;
+      } else {
+        outgoingStatus = 'translating';
+        state.reconnects++;
+      }
+      state.status = overallStatus();
       void appendLog({
         kind: 'event',
         at: Date.now(),
-        text: `Reconnected in ${(msg.ms / 1000).toFixed(1)} s${msg.resumed ? ' (session resumed)' : ''}. Speech during the gap was buffered and sent.`,
+        text: `${who(msg.dir)} reconnected in ${(msg.ms / 1000).toFixed(1)} s${msg.resumed ? ' (session resumed)' : ''}. Speech during the gap was buffered and sent.`,
       });
       break;
     case 'voice-changed':
       void appendLog({
         kind: 'event',
         at: Date.now(),
-        text: `Voice switched to "${msg.voice}" (took ${(msg.ms / 1000).toFixed(1)} s).`,
+        text: `${msg.dir === 'in' ? 'Your' : 'Their'} voice switched to "${msg.voice}" (took ${(msg.ms / 1000).toFixed(1)} s).`,
       });
       break;
     case 'ready':
-      state.status = 'translating';
-      // Only now cut the real mic, so there's no dead air while connecting.
-      toPage({ type: 'translating', on: true });
+      if (msg.dir === 'in') {
+        if (state.incoming) state.incoming.status = 'translating';
+      } else {
+        outgoingStatus = 'translating';
+        // Only now cut the real mic, so there's no dead air while connecting.
+        toPage({ type: 'translating', on: true });
+      }
+      state.status = overallStatus();
       break;
     case 'audio':
       toPage({ type: 'audio', data: msg.data, sentAt: msg.sentAt, turnId: msg.turnId });
       break;
     case 'turn':
-      onTurn(msg.turn);
+      onTurn(msg.turn, msg.dir ?? 'out');
       break;
-    case 'caption':
-      if (msg.heard) state.lastCaption.heard = (state.lastCaption.heard + msg.heard).slice(-300);
-      if (msg.said) state.lastCaption.said = (state.lastCaption.said + msg.said).slice(-300);
+    case 'caption': {
+      const cap = msg.dir === 'in' ? state.incoming?.lastCaption : state.lastCaption;
+      if (!cap) break;
+      if (msg.heard) cap.heard = (cap.heard + msg.heard).slice(-300);
+      if (msg.said) cap.said = (cap.said + msg.said).slice(-300);
       break;
+    }
     case 'notice':
       state.notice = msg.text;
       void appendLog({ kind: 'event', at: Date.now(), text: msg.text });
