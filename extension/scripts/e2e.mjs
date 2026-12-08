@@ -161,7 +161,7 @@ try {
   const after = await page.evaluate(() => window.__levels.splice(0));
 
   // Model pacing: within a burst of output, does audio arrive faster than it plays?
-  const { arrivals, pcm, inPcm, ducks } = await off.evaluate(() => ({ arrivals: __mtDebug.out.arrivals, pcm: __mtDebug.out.pcm, inPcm: __mtDebug.in.pcm, ducks: __mtDebug.ducks }));
+  const { arrivals, pcm, inPcm } = await off.evaluate(() => ({ arrivals: __mtDebug.out.arrivals, pcm: __mtDebug.out.pcm, inPcm: __mtDebug.in.pcm }));
   let bursts = 0, behindEvents = 0, worstBehind = 0;
   for (let i = 0, burstT = 0, audio = 0; i < arrivals.length; i++) {
     const a = arrivals[i];
@@ -209,7 +209,6 @@ try {
       heard: s.incoming.lastCaption.heard.slice(-160),
       said: s.incoming.lastCaption.said.slice(-160),
       reconnects: s.incoming.reconnects,
-      originalTurnedDown: `${ducks.down}× down, ${ducks.up}× back up`,
     },
     error: s.error,
   }, null, 1));

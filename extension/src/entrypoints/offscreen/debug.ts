@@ -16,12 +16,9 @@ export const debug = {
   /** Simulate a dropped connection (outgoing / incoming). */
   dropSession: () => {},
   dropIncoming: () => {},
-  /** Incoming: times the others' original voice was turned down / back up. */
-  ducks: { down: 0, up: 0 },
   reset() {
     this.out = { arrivals: [], pcm: [] };
     this.in = { arrivals: [], pcm: [] };
-    this.ducks = { down: 0, up: 0 };
   },
 };
 (globalThis as unknown as { __mtDebug: typeof debug }).__mtDebug = debug;

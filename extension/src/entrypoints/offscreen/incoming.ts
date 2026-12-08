@@ -1,4 +1,4 @@
-import { INCOMING_DUCK, OUTPUT_SAMPLE_RATE } from '@/lib/config';
+import { OUTPUT_SAMPLE_RATE } from '@/lib/config';
 import { LiveTranslateSession, capturePcm } from '@/lib/live-session';
 import { base64ToFloat32, int16ToBase64, rms, rmsBase64 } from '@/lib/pcm';
 import type { FromOffscreen, IncomingConfig } from '@/lib/protocol';
@@ -7,19 +7,19 @@ import { debug, record } from './debug';
 
 /** Start each burst this far ahead so a late chunk doesn't cause a gap. */
 const LEAD_S = 0.1;
-/** Keep the original turned down this long after the translation pauses. */
-const DUCK_HOLD_S = 0.5;
 const AUDIBLE = 0.01;
 
 /**
  * Incoming: the others → me.
  *
- *   Meet tab audio (chrome.tabCapture) ─┬─► 16 kHz PCM ─► Gemini Live translate ─► 24 kHz PCM ─► translation ─┐
- *                                       └─► original (turned down while the translation speaks) ─────────────┴─► my speakers
+ *   Meet tab audio (chrome.tabCapture) ─► 16 kHz PCM ─► Gemini Live translate ─► 24 kHz PCM ─► my speakers
  *
- * Capturing a tab mutes it for me, so this page plays the original back
- * itself, ducked under the translation like a TV interpreter. Meet never
- * plays my own voice to me, so my outgoing translation doesn't loop back in.
+ * Capturing a tab mutes it for me, and on purpose we don't play the original
+ * back: it arrives ~3 s before its translation, so hearing both means two
+ * voices talking over each other. The catch: someone already speaking my
+ * language gets no translation (the model stays silent), so I hear nothing
+ * from them. Meet never plays my own voice to me, so my outgoing translation
+ * doesn't loop back in.
  * The others' translation is heard in my headphones only; with speakers, my
  * mic would pick it up and translate it back.
  */
@@ -28,13 +28,7 @@ export class IncomingTranslator {
   private capture: { stop(): void } | null = null;
   private live: LiveTranslateSession | null = null;
   private ctx: AudioContext | null = null;
-  private original: GainNode | null = null;
-  private translation: GainNode | null = null;
   private nextPlayTime = 0;
-  /** Audible translation windows in AudioContext time, for ducking. */
-  private speaking: { start: number; end: number }[] = [];
-  private duckTimer: ReturnType<typeof setInterval> | null = null;
-  private ducked = false;
   private turns: TurnTracker;
   private stopped = false;
 
@@ -55,12 +49,8 @@ export class IncomingTranslator {
     } as unknown as MediaStreamConstraints);
     if (this.stopped) return this.release();
 
-    // 2. Keep hearing the call: original → gain → speakers; translation on top.
+    // 2. Playback for the translation only. The original stays muted.
     this.ctx = new AudioContext();
-    this.original = this.ctx.createGain();
-    this.translation = this.ctx.createGain();
-    this.ctx.createMediaStreamSource(this.stream).connect(this.original).connect(this.ctx.destination);
-    this.translation.connect(this.ctx.destination);
     await this.ctx.resume();
 
     // 3. Translator into my language.
@@ -81,7 +71,6 @@ export class IncomingTranslator {
 
     // 4. Tab audio → 16 kHz worklet → model.
     this.capture = await capturePcm(this.stream, this.chunkMs, (buf) => this.onTabChunk(buf));
-    this.duckTimer = setInterval(() => this.duck(), 50);
     console.info(`[MeetTranslate] incoming → ${this.cfg.target}, voice ${this.cfg.voice}`);
     this.send({ type: 'ready', dir: 'in' });
   }
@@ -116,13 +105,13 @@ export class IncomingTranslator {
     buffer.copyToChannel(samples, 0);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
-    src.connect(this.translation!);
+    src.connect(ctx.destination);
     const now = ctx.currentTime;
     const at = Math.max(this.nextPlayTime, now + LEAD_S);
     src.start(at);
     this.nextPlayTime = at + buffer.duration;
 
-    // Where the audible part of this chunk falls, for ducking and the log.
+    // Where the audible part of this chunk falls, for the log.
     let first = -1;
     let last = -1;
     for (let i = 0; i < samples.length; i++) {
@@ -131,30 +120,11 @@ export class IncomingTranslator {
         last = i;
       }
     }
-    if (first < 0) return;
+    if (first < 0 || turnId === null) return;
     const start = at + first / OUTPUT_SAMPLE_RATE;
     const end = at + (last + 1) / OUTPUT_SAMPLE_RATE;
-    const prev = this.speaking.at(-1);
-    if (prev && start - prev.end < DUCK_HOLD_S) prev.end = end;
-    else this.speaking.push({ start, end });
-    if (turnId !== null) {
-      const wall = (t: number) => Math.round(Date.now() + (t - now) * 1000);
-      this.turns.onPlayed(turnId, wall(start), wall(end));
-    }
-  }
-
-  /** Turn the original down while the translation speaks, up again after. */
-  private duck() {
-    const ctx = this.ctx;
-    if (!ctx || !this.original) return;
-    const now = ctx.currentTime;
-    this.speaking = this.speaking.filter((w) => w.end + DUCK_HOLD_S > now);
-    // Start lowering slightly before the translation so its first word is clear.
-    const on = this.speaking.some((w) => now >= w.start - 0.15);
-    if (on === this.ducked) return;
-    this.ducked = on;
-    debug.ducks[on ? 'down' : 'up']++;
-    this.original.gain.setTargetAtTime(on ? INCOMING_DUCK : 1, now, on ? 0.05 : 0.2);
+    const wall = (t: number) => Math.round(Date.now() + (t - now) * 1000);
+    this.turns.onPlayed(turnId, wall(start), wall(end));
   }
 
   setVoice(voice: string) {
@@ -180,7 +150,6 @@ export class IncomingTranslator {
 
   /** Ends the tab capture, which also un-mutes the tab for me. */
   private release() {
-    if (this.duckTimer) clearInterval(this.duckTimer);
     this.capture?.stop();
     this.live?.close();
     this.stream?.getTracks().forEach((t) => t.stop());

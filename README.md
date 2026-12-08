@@ -4,7 +4,7 @@ Chrome extension (MV3, TypeScript, [WXT](https://wxt.dev) 0.21) that live-transl
 
 **Status: step 2 (both directions).**
 - **You speak → they hear** (step 1): the others hear your speech translated, instead of your voice.
-- **They speak → you hear** (step 2): you hear the others translated into your language, with their own voice turned down underneath, plus live captions.
+- **They speak → you hear** (step 2): you hear the others translated into your language, with their own voice muted so the two don't overlap, plus live captions.
 
 Each direction has its own switch, language and voice in the popup.
 
@@ -50,7 +50,7 @@ Each direction has its own switch, language and voice in the popup.
 ```
 
 - **Tab capture** needs a click on the extension, so the popup asks for a stream id when you press Start and hands it to the offscreen page (ids last a few seconds and work once).
-- **Capturing a tab mutes it** for you, so the offscreen page plays the call back itself. While the translation speaks, the original is turned down to 20% (`INCOMING_DUCK` in `config.ts`) and comes back up between sentences, like a TV interpreter.
+- **Capturing a tab mutes it** for you, so the offscreen page plays the call back itself. It deliberately doesn't play the original: it arrives ~3 s before its translation, so you'd hear two voices over each other. You hear only the translation. The trade-off: someone who already speaks your language gets no translation, so you won't hear them while this direction is on.
 - **No loop:** Meet never plays your own voice back to you, so your outgoing translation isn't translated again.
 - **Incoming voices** are Gemini presets only. The paid voices (ElevenLabs, Sarvam) are outgoing only for now.
 
@@ -84,7 +84,7 @@ You need **headphones**. Without them the mic hears the call audio, and there's 
    The paid engines add one network hop (text → voice service → audio), so expect a little more delay; the log shows exactly how much. The engine is fixed while translating; the voice can change **during a call** (Gemini reconnects with the new voice in about 0.6 s, so a sentence being spoken at that moment is cut off; the paid engines switch at the next sentence).
 6. **Pick the languages and start.**
    - **You speak → they hear:** the language they hear, e.g. speak Marathi with `en`.
-   - **They speak → you hear:** turn on its switch and pick your language, e.g. `mr`. Then let the other device speak English: you hear Marathi, with their voice quietly underneath, and the popup shows both captions.
+   - **They speak → you hear:** turn on its switch and pick your language, e.g. `mr`. Then let the other device speak English: you hear only Marathi (their own voice is muted), and the popup shows both captions.
 
    Press **Start translating**, talk, and **pause ≥ 1.2 s between sentences** (each pause starts a new lag measurement). While translating, only the voices can be changed; stop to change languages.
 7. **Read the lag.** The popup shows the median **start lag** (you start talking → translation starts) and the **tail** (you stop → translation finishes), plus playback stats (buffer size, stutters). Logs:
@@ -131,7 +131,7 @@ CHROME_PATH="$HOME/.cache/puppeteer/chrome/<version>/chrome-mac-arm64/Google Chr
 
 It needs Chrome for Testing because branded Chrome ignores `--load-extension`. Install it with `npx @puppeteer/browsers install chrome@stable`.
 
-**Incoming:** `INCOMING=mr` also translates "the others" into Marathi (`OUTGOING=0` for incoming only). A test can't click the extension, so the tab capture itself is faked: the offscreen page gets the same recording as its "Meet tab audio". It saves `incoming-*.wav` (what you'd hear) and reports how often the original was turned down. The real `chrome.tabCapture` step is only exercised in Chrome.
+**Incoming:** `INCOMING=mr` also translates "the others" into Marathi (`OUTGOING=0` for incoming only). A test can't click the extension, so the tab capture itself is faked: the offscreen page gets the same recording as its "Meet tab audio". It saves `incoming-*.wav` (what you'd hear). The real `chrome.tabCapture` step is only exercised in Chrome.
 
 Measured 2026-12-08, same 2.5 s English sentence, both directions running at once with a forced drop at 20 s:
 
