@@ -238,7 +238,7 @@ The paid voices add about 0.7–1 s, the trip from Gemini's text to the voice se
 
 ## Known limits
 
-- **Side panel + tab capture is untested in real Chrome.** Chrome's docs don't say whether a side panel may call `tabCapture.getMediaStreamId`; it needs the extension to have been invoked on the Meet tab (clicking the icon does that). If Start fails with a capture error, click the icon on the Meet tab and press Start again.
+- **Tab capture needs the icon click.** Capturing the call from the side panel works (tested in a real Meet call, Dec 2026), but Chrome only allows `tabCapture.getMediaStreamId` after the extension was invoked on the Meet tab. Opening the panel by clicking the icon there does that. If Start fails with a capture error, click the icon on the Meet tab and press Start again.
 - **The manifest `key`** (fixed id for unpacked installs) has to come out of a Chrome Web Store upload; the store assigns its own id, which then needs its own OAuth client. That's step 4.
 - **Minutes reset at midnight UTC**, not local midnight.
 
